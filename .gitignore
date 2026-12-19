@@ -1,0 +1,17 @@
+# Local editor/tool state
+.vs/
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# Temporary files
+*.log
+*.tmp
+*.bak
+*.old
+*.cache
+
+# Local environment files
+.env
+.env.*
