@@ -53,10 +53,12 @@ jobs:
         AGENTS.md and README.md, not in PR-head content.
 ```
 
-Pin `@v1` deliberately (or an immutable commit SHA for stronger supply-chain
-pinning) and update each consumer's pin when a new reusable workflow release is
-ready. Workflows that invoke another reusable workflow in this repository call
-it by the same `@v1` ref.
+Pin consuming `uses:` references to a reviewed immutable commit SHA (or
+deliberately updated release tag) and change the pin when a new reusable
+workflow revision is ready. Workflows that invoke another reusable workflow in
+this repository use the self-reference syntax
+`uses: $/.github/workflows/<file>` so the nested call resolves to the same
+Sanet.Forge commit as the workflow that contains it.
 
 Triggers, concurrency groups, trigger branch filters, and workflow lists (such
 as the module workflows watched by `coverage-comment.yml`) stay in the
@@ -100,7 +102,7 @@ Policy, job execution, and workflow logic live here.
   `--include` globs)
 - Secrets: `OPENCODE_API_KEY`, `OPENCODE_BOT_TOKEN`, `RELEASE_TOKEN` (forwarded
   to the coverage agent when a report is produced)
-- `test-coverage-agent.yml` accepts `pr_number`, `head_sha`,
+- `test-coverage-agent.yml` accepts `pr_number`, `head_sha`, `base_sha`,
   `report_artifact`, and the same three secrets.
 
 ## Repository contract
