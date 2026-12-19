@@ -479,7 +479,7 @@ jobs:
   trigger-coverage-agent:
     needs: post-coverage-comment
     if: needs.post-coverage-comment.outputs.has_report == 'true'
-    uses: anton-makarevich/Sanet.Forge/.github/workflows/test-coverage-agent.yml@v1
+    uses: $/.github/workflows/test-coverage-agent.yml
     permissions:
       actions: read
       contents: write

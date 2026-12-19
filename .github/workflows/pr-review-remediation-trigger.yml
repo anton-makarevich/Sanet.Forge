@@ -325,7 +325,7 @@ jobs:
   run_remediation_command:
     needs: resolve_remediation_command
     if: ${{ !cancelled() && needs.resolve_remediation_command.outputs.runnable == 'true' }}
-    uses: anton-makarevich/Sanet.Forge/.github/workflows/pr-review-remediation.yml@v1
+    uses: $/.github/workflows/pr-review-remediation.yml
     permissions:
       actions: read
       contents: write
