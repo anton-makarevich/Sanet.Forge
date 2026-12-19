@@ -43,12 +43,16 @@ jobs:
       actions: read
       contents: read
       pull-requests: write
+    # Agent-owned stacked branches still run module CI, but coverage-comment
+    # skips them so they do not receive a coverage comment or trigger the agent
+    # recursively.
     if: >-
       github.event.workflow_run.event == 'pull_request' &&
       !startsWith(github.event.workflow_run.head_branch, 'agent/')
     outputs:
       pr_number: ${{ steps.pr.outputs.pr_number }}
       head_sha: ${{ steps.pr.outputs.head_sha }}
+      base_sha: ${{ steps.pr.outputs.base_sha }}
       has_report: ${{ steps.report.outputs.has_report }}
     steps:
       # workflow_run uses the base repository's default branch here. Only the
@@ -81,9 +85,17 @@ jobs:
             echo "::error::Could not determine pull request number from workflow_run event or pull request lookup"
             exit 1
           fi
-          CURRENT_HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+          PR_DETAILS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            --jq '[.head.sha, .base.sha] | @tsv')
+          CURRENT_HEAD_SHA=$(printf '%s' "$PR_DETAILS" | cut -f1)
+          CURRENT_BASE_SHA=$(printf '%s' "$PR_DETAILS" | cut -f2)
+          if [ -z "$CURRENT_HEAD_SHA" ] || [ -z "$CURRENT_BASE_SHA" ]; then
+            echo "::error::Could not resolve the head and base of pull request #$PR_NUMBER"
+            exit 1
+          fi
           echo "pr_number=$PR_NUMBER" >> "$GITHUB_OUTPUT"
           echo "head_sha=$CURRENT_HEAD_SHA" >> "$GITHUB_OUTPUT"
+          echo "base_sha=$CURRENT_BASE_SHA" >> "$GITHUB_OUTPUT"
 
       # Every module workflow runs its own job, so the raw coverage has to be
       # collected from all runs of this commit before Cocodif can render a
@@ -203,6 +215,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
           INSTRUMENTED_SOURCE_REGEX: ${{ inputs.instrumented_source_regex }}
         shell: bash
         run: |
@@ -217,12 +230,16 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER/files?per_page=100" \
             --paginate --jq '.[].filename' > "$RUNNER_TEMP/pr-files.txt"
 
-          # The listing reflects the head at fetch time, so re-read the head and
-          # only continue when it is still the commit whose coverage was
-          # downloaded; otherwise paths and coverage describe different commits.
-          CURRENT_HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
-          if [ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ]; then
-            echo "::notice::PR head moved to $CURRENT_HEAD_SHA; skipping coverage for $HEAD_SHA"
+          # The listing reflects the head and base at fetch time, so re-read both
+          # and only continue when they still match the head whose coverage was
+          # downloaded and the base captured when the PR was resolved; otherwise
+          # paths and coverage describe a different comparison.
+          PR_DETAILS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            --jq '[.head.sha, .base.sha] | @tsv')
+          CURRENT_HEAD_SHA=$(printf '%s' "$PR_DETAILS" | cut -f1)
+          CURRENT_BASE_SHA=$(printf '%s' "$PR_DETAILS" | cut -f2)
+          if [ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ] || [ "$CURRENT_BASE_SHA" != "$BASE_SHA" ]; then
+            echo "::notice::PR head/base moved (head ${CURRENT_HEAD_SHA:-unknown}, base ${CURRENT_BASE_SHA:-unknown}); skipping coverage for ${HEAD_SHA} against ${BASE_SHA}"
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -249,6 +266,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -264,15 +282,20 @@ jobs:
              && [ -s "$diff_path" ]; then
             # An unavailable or incomplete re-read makes the diff untrustworthy.
             PR_DETAILS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-              --jq '[.head.sha, .changed_files] | @tsv' 2>/dev/null || true)
+              --jq '[.head.sha, .base.sha, .changed_files] | @tsv' 2>/dev/null || true)
             CURRENT_HEAD_SHA=$(printf '%s' "$PR_DETAILS" | cut -f1)
-            EXPECTED_DIFF_FILES=$(printf '%s' "$PR_DETAILS" | cut -f2)
+            CURRENT_BASE_SHA=$(printf '%s' "$PR_DETAILS" | cut -f2)
+            EXPECTED_DIFF_FILES=$(printf '%s' "$PR_DETAILS" | cut -f3)
             if [ -n "$CURRENT_HEAD_SHA" ] && [ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ]; then
               echo "::notice::PR head moved to $CURRENT_HEAD_SHA; skipping coverage for $HEAD_SHA"
               stale=true
               : > "$diff_path"
-            elif [ -z "$CURRENT_HEAD_SHA" ] || ! [[ "$EXPECTED_DIFF_FILES" =~ ^[0-9]+$ ]]; then
-              echo "::notice::Could not confirm PR head $HEAD_SHA (got ${CURRENT_HEAD_SHA:-unknown}); discarding diff"
+            elif [ -n "$CURRENT_BASE_SHA" ] && [ "$CURRENT_BASE_SHA" != "$BASE_SHA" ]; then
+              echo "::notice::PR base moved to $CURRENT_BASE_SHA; skipping coverage for base $BASE_SHA"
+              stale=true
+              : > "$diff_path"
+            elif [ -z "$CURRENT_HEAD_SHA" ] || [ -z "$CURRENT_BASE_SHA" ] || ! [[ "$EXPECTED_DIFF_FILES" =~ ^[0-9]+$ ]]; then
+              echo "::notice::Could not confirm PR head $HEAD_SHA and base $BASE_SHA (got head ${CURRENT_HEAD_SHA:-unknown}, base ${CURRENT_BASE_SHA:-unknown}); discarding diff"
               : > "$diff_path"
             else
               diff_file_count=$(grep -c '^diff --git ' "$diff_path" || true)
@@ -414,16 +437,17 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      # Re-validate the PR head inside the serialised PR concurrency group right
-      # before publishing, so a run for an older head cannot overwrite a newer
-      # report.
-      - name: Verify PR head before publishing
+      # Re-validate the PR head and base inside the serialised PR concurrency
+      # group right before publishing, so a run for an older comparison cannot
+      # overwrite a newer report.
+      - name: Verify PR head and base before publishing
         id: publish-check
         if: steps.report.outputs.report-path != '' || steps.missing-report.outputs.report-path != ''
         env:
           GH_TOKEN: ${{ github.token }}
           PR_NUMBER: ${{ steps.pr.outputs.pr_number }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
+          BASE_SHA: ${{ steps.pr.outputs.base_sha }}
         shell: bash
         run: |
           set -euo pipefail
@@ -431,9 +455,12 @@ jobs:
             echo "::error::Unexpected pull request number: ${PR_NUMBER:-<empty>}"
             exit 1
           fi
-          CURRENT_HEAD_SHA=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
-          if [ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ]; then
-            echo "::notice::PR head moved to $CURRENT_HEAD_SHA; skipping coverage comment for $HEAD_SHA"
+          PR_DETAILS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            --jq '[.head.sha, .base.sha] | @tsv')
+          CURRENT_HEAD_SHA=$(printf '%s' "$PR_DETAILS" | cut -f1)
+          CURRENT_BASE_SHA=$(printf '%s' "$PR_DETAILS" | cut -f2)
+          if [ "$CURRENT_HEAD_SHA" != "$HEAD_SHA" ] || [ "$CURRENT_BASE_SHA" != "$BASE_SHA" ]; then
+            echo "::notice::PR head/base moved (head ${CURRENT_HEAD_SHA:-unknown}, base ${CURRENT_BASE_SHA:-unknown}); skipping coverage comment for ${HEAD_SHA} against ${BASE_SHA}"
             echo "publish=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -464,4 +491,5 @@ jobs:
     with:
       pr_number: ${{ needs.post-coverage-comment.outputs.pr_number }}
       head_sha: ${{ needs.post-coverage-comment.outputs.head_sha }}
+      base_sha: ${{ needs.post-coverage-comment.outputs.base_sha }}
       report_artifact: cocodif-report
