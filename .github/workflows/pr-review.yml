@@ -5,8 +5,10 @@ name: PR Review
 #   pull_request   - PRs targeting the default branch, same-repository and
 #                    non-draft only. The workflow file comes from the PR head, so
 #                    this entry point is limited to people who can already push
-#                    branches to this repository; the job token stays read-only,
-#                    and the reviewer credentials are exposed to that job only.
+#                    branches to this repository; the job token is scoped to
+#                    reading contents and actions and writing pull requests for
+#                    publication, and the reviewer credentials are exposed to the
+#                    review job only.
 #   issue_comment  - maintainer `/code-review` command. The command must be the
 #                    first word of the comment and the PR must be open. It works
 #                    for any base branch, including non-default and fork PRs.
@@ -65,6 +67,25 @@ on:
     secrets:
       OPENCODE_API_KEY:
         required: true
+    outputs:
+      pr_number:
+        description: Pull request number resolved for the review
+        value: ${{ jobs.review.outputs.pr_number }}
+      head_sha:
+        description: Reviewed pull request head commit SHA
+        value: ${{ jobs.review.outputs.head_sha }}
+      base_sha:
+        description: Reviewed pull request base commit SHA
+        value: ${{ jobs.review.outputs.base_sha }}
+      findings_count:
+        description: Number of findings in the published review
+        value: ${{ jobs.report.outputs.findings_count }}
+      has_findings:
+        description: Whether the published review has findings
+        value: ${{ jobs.report.outputs.has_findings }}
+      post_comment:
+        description: Whether the review result was published
+        value: ${{ jobs.report.outputs.post_comment }}
 
 permissions:
   contents: read
@@ -262,9 +283,11 @@ jobs:
       # best-effort freshness guard and defense in depth, not a security
       # boundary: only maintainers can issue `/code-review`, the reviewed head is
       # still pinned by immutable SHA for the rest of the run, and a maintainer
-      # can always re-comment if the head changed. GitHub's commit APIs do not
-      # provide a trustworthy server-side timestamp for when an arbitrary SHA
-      # was pushed to the PR, so this metadata limitation is accepted.
+      # can always re-comment if the head changed. GitHub's commit APIs and PR
+      # timeline `committed` events do not provide a trustworthy server-side
+      # timestamp for ordinary pushes (their dates reuse Git metadata), and only
+      # force pushes emit a separate server-timed timeline event, so this
+      # metadata limitation is accepted.
       - name: Verify the command is newer than the reviewed commit
         if: steps.gate.outputs.is_command == 'true' && github.event_name == 'issue_comment'
         env:
@@ -450,6 +473,41 @@ jobs:
 
           result=.pr-review/result.json
 
+          # Mirror the structural schema enforced by the report job after its
+          # clipping step. String length limits are omitted here because
+          # over-long strings are clipped there before validation, so they should
+          # not trigger an unnecessary fallback run.
+          schema_valid() {
+            jq -e '
+              def priority: IN("P0", "P1", "P2", "P3", "P4");
+              def category:
+                IN("correctness", "concurrency", "resource_management",
+                   "security", "api", "performance", "tests",
+                   "observability", "maintainability");
+              (.schema_version == 1)
+              and ((.summary | type) == "string")
+              and ((.changes | type) == "array")
+              and ((.changes | length) <= 40)
+              and ([.changes[] | type == "object"
+                    and ((.file | type) == "string")
+                    and ((.description | type) == "string")] | all)
+              and ((.findings | type) == "array")
+              and ((.findings | length) <= 60)
+              and ([.findings[] | type == "object"
+                    and ((.file | type) == "string")
+                    and ((.line == null) or ((.line | type) == "number"))
+                    and (.priority | priority)
+                    and (.category | category)
+                    and ((.problem | type) == "string")
+                    and ((.impact | type) == "string")
+                    and ((.recommendation | type) == "string")
+                    and ((.evidence == null) or ((.evidence | type) == "string"))] | all)
+              and ((.residual_risks | type) == "array")
+              and ((.residual_risks | length) <= 10)
+              and ([.residual_risks[] | type == "string"] | all)
+            ' "$1" > /dev/null 2>&1
+          }
+
           # Success means a usable review, not merely a zero exit code: a model
           # can fail mid-run and leave nothing (or half a document) behind.
           # `--standalone` keeps the run in one process instead of a background
@@ -460,7 +518,11 @@ jobs:
             opencode run --standalone --agent pr-reviewer --model "$1" "${prompt}"
             rc=$?
             echo "::endgroup::"
-            [ "${rc}" -eq 0 ] && jq -e . "${result}" > /dev/null 2>&1
+            [ "${rc}" -eq 0 ] || return 1
+            [ -f "${result}" ] || return 1
+            [ "$(wc -c < "${result}")" -le 100000 ] || return 1
+            jq -e -s 'length == 1 and (.[0] | type == "object")' "${result}" > /dev/null 2>&1 || return 1
+            schema_valid "${result}"
           }
 
           if attempt "${PRIMARY_MODEL}"; then
@@ -571,9 +633,15 @@ jobs:
           # Inline review anchors are specific to the reviewed head, so also
           # skip when the live head moved.
           #
-          # Distinguish a confirmed mismatch (skip and pass: the newer run owns
-          # the result) from a failure to verify the live PR at all (error and
-          # fail: an API outage must not hide a blocking/error review).
+          # Distinguish:
+          # - confirmed skips that pass: the PR closed, an automatic review was
+          #   retargeted away from the default branch, or the head moved (a newer
+          #   pull_request run owns the result);
+          # - failures that must not pass: inability to verify the live PR, or a
+          #   base commit change while the head stayed fixed. A base-only advance
+          #   does not trigger a replacement pull_request run, so publishing a
+          #   stale result would review against the old base and hide a blocking
+          #   verdict; require a fresh review instead.
           post_comment=true
           verification_failed=false
           verification_reason=""
@@ -599,15 +667,16 @@ jobs:
             if [ "${live_state}" != "open" ]; then
               post_comment=false
               verification_reason="pull request #${PR_NUMBER} is no longer open"
-            elif [ "${live_base_sha}" != "${BASE_SHA}" ]; then
-              post_comment=false
-              verification_reason="pull request #${PR_NUMBER} now targets a different base commit"
-            elif [ "${live_head_sha}" != "${HEAD_SHA}" ]; then
-              post_comment=false
-              verification_reason="pull request #${PR_NUMBER} head moved; skipping stale result for ${HEAD_SHA}"
             elif [ "${EVENT_NAME}" = "pull_request" ] && [ "${live_base_ref}" != "${DEFAULT_BRANCH}" ]; then
               post_comment=false
               verification_reason="pull request #${PR_NUMBER} no longer targets ${DEFAULT_BRANCH}"
+            elif [ "${live_head_sha}" != "${HEAD_SHA}" ]; then
+              post_comment=false
+              verification_reason="pull request #${PR_NUMBER} head moved; skipping stale result for ${HEAD_SHA}"
+            elif [ "${live_base_sha}" != "${BASE_SHA}" ]; then
+              post_comment=false
+              verification_failed=true
+              verification_reason="pull request #${PR_NUMBER} base commit changed since this review started; a fresh review is required"
             fi
           fi
 
@@ -751,8 +820,8 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
       - name: Post PR review
+        id: publish
         if: steps.verdict.outputs.post_comment == 'true'
-        continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
@@ -774,7 +843,6 @@ jobs:
           import subprocess
           import sys
           import tempfile
-          import time
 
           result_path = sys.argv[1]
           repo = os.environ["REPO"]
@@ -897,8 +965,8 @@ jobs:
                   gh("api", "--paginate", f"repos/{repo}/pulls/{pr_number}/comments?per_page=100").stdout
               )
           except Exception as exc:
-              print(f"::warning::Could not list existing PR reviews/comments; skipping review publication: {exc}")
-              sys.exit(0)
+              print(f"::error::Could not list existing PR reviews/comments; cannot publish review: {exc}")
+              sys.exit(1)
 
           summary_review = None
           for review in reviews:
@@ -1063,19 +1131,22 @@ jobs:
           failed_findings = []
           batch_review_ids = []
           batch_placeholder_body = f"{batch_marker}\nInline review comments for `{head_sha}`."
-          chunk_size = 20
-          for start in range(0, len(comments_to_post), chunk_size):
-              batch_items = comments_to_post[start:start + chunk_size]
-              batch_payloads = [item["payload"] for item in batch_items]
+          # comments_to_post already contains only anchors validated against the
+          # PR diff (off-diff anchors stay in the review body). GitHub documents no
+          # 20-comment API limit, so send every accepted anchor in one review
+          # request and keep the per-comment retry only as an API-rejection
+          # fallback.
+          if comments_to_post:
+              batch_payloads = [item["payload"] for item in comments_to_post]
               ok, review_id = post_review(batch_placeholder_body, batch_payloads)
               if ok:
                   if review_id is not None:
                       batch_review_ids.append(review_id)
-                  posted_ids.update(item["id"] for item in batch_items)
+                  posted_ids.update(item["id"] for item in comments_to_post)
               else:
                   # The review API is atomic: retry each comment so valid findings
                   # still post. Failures stay visible in the review summary body.
-                  for item in batch_items:
+                  for item in comments_to_post:
                       ok_one, review_id_one = post_review(batch_placeholder_body, [item["payload"]])
                       if ok_one:
                           if review_id_one is not None:
@@ -1084,8 +1155,6 @@ jobs:
                       else:
                           print(f"::warning::Skipping unpostable inline comment: {item['payload'].get('path')}:{item['payload'].get('line')}")
                           failed_findings.append(item["finding"])
-              if start + chunk_size < len(comments_to_post):
-                  time.sleep(1)
 
           body_off_diff = off_diff_findings + failed_findings
           posted_count = len(posted_ids)
@@ -1223,22 +1292,34 @@ jobs:
               summary_review_id = batch_review_ids[0]
               summary_review = None
 
+          publication_failed = False
           if summary_review_id is None:
-              post_review(body_text, [])
+              ok, _ = post_review(body_text, [])
+              if not ok:
+                  print("::error::Failed to post the PR review summary.")
+                  publication_failed = True
           elif summary_review is not None:
               old_body = summary_review.get("body") or ""
               if body_text != old_body:
-                  if not update_review(summary_review_id, body_text):
+                  ok = update_review(summary_review_id, body_text)
+                  if not ok:
                       print("::warning::Could not update the existing PR review summary; posting a fresh summary review.")
-                      post_review(body_text, [])
+                      ok, _ = post_review(body_text, [])
+                      if not ok:
+                          print("::error::Failed to post a fresh PR review summary review.")
+                          publication_failed = True
           else:
-              if not update_review(summary_review_id, body_text):
+              ok = update_review(summary_review_id, body_text)
+              if not ok:
                   print("::warning::Could not attach the summary to the inline review; posting a separate summary review.")
-                  post_review(body_text, [])
+                  ok, _ = post_review(body_text, [])
+                  if not ok:
+                      print("::error::Failed to post a separate PR review summary review.")
+                      publication_failed = True
 
           # Keep exactly one review carrying the summary body. Any additional
-          # batch reviews (when a summary review already existed or findings
-          # spanned multiple API batches) get a compact inline-only body instead
+          # inline reviews (when a summary review already existed or per-comment
+          # fallback retries were needed) get a compact inline-only body instead
           # of a marker-only review.
           for review_id in batch_review_ids:
               if review_id == summary_review_id:
@@ -1250,10 +1331,12 @@ jobs:
               f"Inline review comments present: {posted_count}/{len(candidate_ids)}; "
               f"{len(body_off_diff)} finding(s) listed in the review body."
           )
+          if publication_failed:
+              sys.exit(1)
           PYTHON
 
       - name: Acknowledge the triggering command
-        if: steps.verdict.outputs.post_comment == 'true' && github.event_name == 'issue_comment'
+        if: github.event_name == 'issue_comment' && steps.verdict.outputs.post_comment == 'true' && steps.publish.outcome == 'success'
         continue-on-error: true
         env:
           GH_TOKEN: ${{ github.token }}

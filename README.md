@@ -81,6 +81,8 @@ Policy, job execution, and workflow logic live here.
   (required); `primary_model` (default `opencode/big-pickle`),
   `fallback_model` (default `opencode-go/glm-5.3-flash`)
 - Secrets: `OPENCODE_API_KEY` (required)
+- Outputs: `pr_number`, `head_sha`, `base_sha` (review job) and
+  `findings_count`, `has_findings`, `post_comment` (report job)
 - `pr-review-fork-notice.yml` takes no inputs or secrets.
 
 ### `pr-review-remediation-trigger.yml` / `pr-review-remediation.yml`
