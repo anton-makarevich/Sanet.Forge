@@ -108,6 +108,10 @@ Policy, job execution, and workflow logic live here.
   `version_property` (default `VersionPrefix`)
 - Secrets: none. Callers keep the `pull_request` trigger, branch/path filters,
   and read-only `contents` permission.
+- On `pull_request` events the comparison uses the event's immutable base
+  commit (`github.event.pull_request.base.sha`); non-PR callers fall back to
+  `origin/${base_ref || 'main'}`. The property is parsed as XML, and later
+  declarations override earlier ones.
 
 ### `pr-review-remediation-trigger.yml` / `pr-review-remediation.yml`
 

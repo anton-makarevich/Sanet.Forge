@@ -1,8 +1,8 @@
 name: PR Version Check
 
 # Reusable version gate: fails when a pull request leaves the declared version
-# unchanged relative to its base branch. Callers own the triggers, branch/path
-# filters, concurrency, and permissions.
+# unchanged relative to the PR's base commit. Callers own the triggers,
+# branch/path filters, concurrency, and permissions.
 
 on:
   workflow_call:
@@ -38,6 +38,8 @@ jobs:
         env:
           VERSION_FILE: ${{ inputs.version_file }}
           VERSION_PROPERTY: ${{ inputs.version_property }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
           BASE_REF: ${{ github.base_ref || 'main' }}
         run: |
           set -euo pipefail
@@ -47,32 +49,101 @@ jobs:
             exit 1
           fi
 
-          read_version() {
-            local content="$1"
-            local label="$2"
-            local version
-            version="$(printf '%s\n' "${content}" \
-              | grep -m1 "<${VERSION_PROPERTY}>" \
-              | sed "s/.*<${VERSION_PROPERTY}>\(.*\)<\/${VERSION_PROPERTY}>.*/\1/" \
-              || true)"
-            if [ -z "${version}" ]; then
-              echo "::error::Could not find <${VERSION_PROPERTY}> in ${VERSION_FILE} on ${label}." >&2
+          workdir="$(mktemp -d)"
+          trap 'rm -rf "${workdir}"' EXIT
+
+          if [ -n "${PR_NUMBER}" ]; then
+            if ! [[ "${PR_BASE_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::Missing or invalid pull request base SHA '${PR_BASE_SHA}'." >&2
               exit 1
             fi
-            printf '%s\n' "${version}"
-          }
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              git fetch --no-tags --depth=1 origin "${PR_BASE_SHA}" >/dev/null 2>&1 || true
+            fi
+            if ! git cat-file -e "${PR_BASE_SHA}^{commit}" 2>/dev/null; then
+              echo "::error::Base commit ${PR_BASE_SHA} is not available in the checkout." >&2
+              exit 1
+            fi
+            base_rev="${PR_BASE_SHA}"
+            base_label="base commit ${PR_BASE_SHA}"
+          else
+            base_rev="origin/${BASE_REF}"
+            if ! git rev-parse --verify "${base_rev}^{commit}" >/dev/null 2>&1; then
+              echo "::error::Base ref ${base_rev} is not available in the checkout." >&2
+              exit 1
+            fi
+            base_label="${base_rev}"
+          fi
 
-          current_content="$(cat "${VERSION_FILE}")"
-          current_version="$(read_version "${current_content}" 'the current branch')"
-
-          if ! base_content="$(git show "origin/${BASE_REF}:${VERSION_FILE}" 2>/dev/null)"; then
-            echo "::error::Could not read ${VERSION_FILE} from origin/${BASE_REF}." >&2
+          if ! git show "${base_rev}:${VERSION_FILE}" > "${workdir}/base" 2>/dev/null; then
+            echo "::error::Could not read ${VERSION_FILE} from ${base_label}." >&2
             exit 1
           fi
-          base_version="$(read_version "${base_content}" "origin/${BASE_REF}")"
+
+          python3 - "${VERSION_FILE}" "${workdir}/base" "${VERSION_PROPERTY}" > "${workdir}/versions" <<'PY'
+          import re
+          import sys
+          import xml.etree.ElementTree as ET
+
+          current_path, base_path, prop = sys.argv[1:4]
+          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", prop):
+              print(f"::error::Invalid version_property '{prop}'.", file=sys.stderr)
+              raise SystemExit(1)
+
+          version_pattern = re.compile(
+              r"^(?=.*[0-9])[0-9A-Za-z](?:[0-9A-Za-z._+-]*[0-9A-Za-z])?$"
+          )
+
+          def local_name(tag):
+              return tag.rsplit("}", 1)[-1] if isinstance(tag, str) else ""
+
+          def read_version(path, label):
+              try:
+                  with open(path, encoding="utf-8") as handle:
+                      content = handle.read()
+              except OSError as exc:
+                  print(f"::error::Could not read {label}: {exc}", file=sys.stderr)
+                  raise SystemExit(1)
+              if "<!DOCTYPE" in content or "<!ENTITY" in content:
+                  print(f"::error::Unsupported XML declaration in {label}.", file=sys.stderr)
+                  raise SystemExit(1)
+              try:
+                  root = ET.fromstring(content)
+              except ET.ParseError as exc:
+                  print(f"::error::Could not parse {label} as XML: {exc}", file=sys.stderr)
+                  raise SystemExit(1)
+              version = None
+              for element in root.iter():
+                  if local_name(element.tag) != prop:
+                      continue
+                  version = " ".join("".join(element.itertext()).split())
+              if version is None:
+                  print(f"::error::Could not find <{prop}> in {label}.", file=sys.stderr)
+                  raise SystemExit(1)
+              if not version:
+                  print(f"::error::Empty <{prop}> declaration in {label}.", file=sys.stderr)
+                  raise SystemExit(1)
+              if not version_pattern.fullmatch(version):
+                  print(f"::error::Invalid <{prop}> value '{version}' in {label}.", file=sys.stderr)
+                  raise SystemExit(1)
+              return version
+
+          current_version = read_version(current_path, "the current branch")
+          base_version = read_version(base_path, "the base revision")
+          print(current_version)
+          print(base_version)
+          PY
+
+          mapfile -t versions < "${workdir}/versions"
+          if [ "${#versions[@]}" -ne 2 ]; then
+            echo "::error::Failed to extract ${VERSION_PROPERTY} from both revisions." >&2
+            exit 1
+          fi
+          current_version="${versions[0]}"
+          base_version="${versions[1]}"
 
           echo "Current: ${current_version}"
-          echo "Base (${BASE_REF}): ${base_version}"
+          echo "Base (${base_label}): ${base_version}"
           if [ "${current_version}" = "${base_version}" ]; then
             echo "::error::${VERSION_PROPERTY} (${current_version}) must be bumped before merging into ${BASE_REF}."
             exit 1
