@@ -8,6 +8,7 @@ on:
     paths:
       - '.github/workflows/pr-review.yml'
       - '.github/workflows/review-result.yml'
+      - 'mise.toml'
       - 'tools/review-result/**'
   push:
     branches:
@@ -15,6 +16,7 @@ on:
     paths:
       - '.github/workflows/pr-review.yml'
       - '.github/workflows/review-result.yml'
+      - 'mise.toml'
       - 'tools/review-result/**'
   workflow_dispatch:
 
@@ -28,5 +30,8 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
       - name: Verify over-long result fields are clipped, not rejected
-        run: bash tools/review-result/test-clip.sh
+        run: mise run test-review-result

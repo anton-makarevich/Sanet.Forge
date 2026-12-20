@@ -37,8 +37,10 @@ name: opencode
 #
 # Reusable workflow: callers own the triggering events and concurrency policy,
 # and pass model overrides, the Avalonia docs MCP toggle, and secrets through
-# `workflow_call`. Repository setup (mise.toml tasks, AGENTS.md and local
-# skills) still comes from the caller's default branch.
+# `workflow_call`. Shared tooling dependencies/tasks and the bookkeeping logic
+# live in this repository (Sanet.Forge); repository setup such as AGENTS.md,
+# the agent definition and local skills still comes from the caller's default
+# branch.
 
 on:
   workflow_call:
@@ -234,7 +236,8 @@ jobs:
             fi
           fi
 
-      # Trusted tooling comes from the default branch, never from the PR head.
+      # Repo-local tooling comes from the default branch, never from the PR
+      # head; shared tooling/tasks come from the pinned Sanet.Forge revision.
       - name: Checkout default branch for tooling
         uses: actions/checkout@v7
         with:
@@ -242,11 +245,22 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
-      - name: Install mise tools
+      - name: Checkout shared Sanet.Forge tooling
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .sanet-forge
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install mise tools (shared tooling)
         uses: jdx/mise-action@v5
+        with:
+          working_directory: .sanet-forge
 
       - name: Install OpenCode CLI
-        run: mise run install-opencode
+        run: mise -C .sanet-forge run install-opencode
 
       # The pin lives in mise.toml. `--auto` and the `mcp.servers` config are V2
       # features: V1 would reject the flag or silently ignore the config, so a
@@ -262,10 +276,16 @@ jobs:
           fi
 
       - name: Install skills
-        run: mise run install-skills
+        run: |
+          set -euo pipefail
+          mise trust mise.toml >/dev/null 2>&1 || true
+          mise run install-skills
 
       - name: Install Serena
-        run: mise run install-serena
+        run: mise -C .sanet-forge run install-serena
+
+      - name: Remove shared tooling checkout
+        run: rm -rf .sanet-forge
 
       - name: Configure Serena for OpenCode
         env:

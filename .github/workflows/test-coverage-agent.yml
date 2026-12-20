@@ -229,11 +229,21 @@ jobs:
             exit 1
           fi
 
-      # Trusted tooling comes from the default branch, never from the PR head.
+      # Repo-local tooling comes from the default branch, never from the PR
+      # head; shared tooling/tasks come from the pinned Sanet.Forge revision.
       - name: Checkout default branch for tooling
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Checkout shared Sanet.Forge tooling
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .sanet-forge
           fetch-depth: 1
           persist-credentials: false
 
@@ -242,11 +252,13 @@ jobs:
         with:
           global-json-file: global.json
 
-      - name: Install mise tools
+      - name: Install mise tools (shared tooling)
         uses: jdx/mise-action@v5
+        with:
+          working_directory: .sanet-forge
 
       - name: Install OpenCode CLI
-        run: mise run install-opencode
+        run: mise -C .sanet-forge run install-opencode
 
       # The pin lives in mise.toml. V1 would reject `--auto` and drop agent
       # permissions, so a broken pin must fail here instead of running unsafe.
@@ -261,10 +273,16 @@ jobs:
           fi
 
       - name: Install skills
-        run: mise run install-skills
+        run: |
+          set -euo pipefail
+          mise trust mise.toml >/dev/null 2>&1 || true
+          mise run install-skills
 
       - name: Install Serena
-        run: mise run install-serena
+        run: mise -C .sanet-forge run install-serena
+
+      - name: Remove shared tooling checkout
+        run: rm -rf .sanet-forge
 
       - name: Prepare working branch
         id: branch

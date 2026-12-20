@@ -1,0 +1,192 @@
+[tools]
+"gh" = "2.108.0"
+"jq" = "1.8.2"
+"uv" = "0.12.0"
+
+# Shared tooling entrypoint for the reusable workflows in this repository.
+# These tasks are single-source definitions used by Sanet.Forge pipelines and
+# are also available for local checks. Consuming repositories only keep their
+# repo-local tasks (for example install-skills and analyzer-gate).
+
+# The OpenCode CLI is intentionally NOT a mise tool: it is installed on demand
+# by the agent workflows. This task is the single source of truth for its version.
+[tasks.install-opencode]
+shell = "bash -c"
+description = "Installs the pinned OpenCode CLI (used by the GitHub workflows)"
+run = """
+npm install -g @opencode/cli@2.4.4
+opencode --version
+"""
+
+[tasks.install-serena]
+shell = "bash -c"
+description = "Installs the Serena MCP server via uv tool install"
+run = """
+uv tool install -p 3.13 serena-agent
+serena --version
+"""
+
+[tasks.update-serena]
+shell = "bash -c"
+description = "Updates the Serena MCP server to the latest version"
+run = "uv tool upgrade -p 3.13 serena-agent"
+
+[tasks.install-cocodif]
+shell = "bash -c"
+description = "Installs or updates Cocodif to the pinned version used for local diff coverage"
+env = { COCODIF_VERSION = "0.3.0" }
+run = """
+if dotnet tool list --global | grep -qi '^sanet[.]cocodif[[:space:]]'; then
+  dotnet tool update --global Sanet.Cocodif --version "$COCODIF_VERSION"
+else
+  dotnet tool install --global Sanet.Cocodif --version "$COCODIF_VERSION"
+fi
+"""
+
+[tasks.review-result-clip]
+shell = "bash -c"
+quiet = true
+description = "Clips over-long review-result fields in place and emits a workflow warning"
+run = '''
+set -eu
+: "${LIMITS_FILE:?LIMITS_FILE is required}"
+: "${RESULT_FILE:?RESULT_FILE is required}"
+if ! output="$(jq -c --slurpfile limits "${LIMITS_FILE}" -f tools/review-result/clip.jq "${RESULT_FILE}" 2>/dev/null)"; then
+  exit 0
+fi
+[ -n "${output}" ] || exit 0
+clipped="$(printf '%s\n' "${output}" | jq -r '.plan | map("\(.label) (\(.length)>\(.max))") | join(", ")' 2>/dev/null || true)"
+[ -n "${clipped}" ] || exit 0
+echo "::warning::Clipped over-long result fields: ${clipped}"
+if printf '%s\n' "${output}" | jq -r '.result' > "${RESULT_FILE}.clipped" 2>/dev/null; then
+  mv "${RESULT_FILE}.clipped" "${RESULT_FILE}"
+else
+  rm -f "${RESULT_FILE}.clipped"
+fi
+'''
+
+[tasks.review-result-validate]
+shell = "bash -c"
+quiet = true
+description = "Validates a review-result JSON file and prints offending paths"
+run = '''
+set -eu
+: "${VALIDATOR_FILE:?VALIDATOR_FILE is required}"
+: "${RESULT_FILE:?RESULT_FILE is required}"
+jq -r -f "${VALIDATOR_FILE}" "${RESULT_FILE}"
+'''
+
+[tasks.test-review-result]
+shell = "bash -c"
+description = "Runs the review-result clipping/validation regression suite"
+run = '''
+set -eu
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+workdir="$(mktemp -d)"
+trap 'rm -rf "${workdir}"' EXIT
+
+fail() {
+  echo "FAIL: $*" >&2
+  exit 1
+}
+
+clip_result() {
+  limits="$1"
+  result="$2"
+  output="$(jq -c --slurpfile limits "${limits}" -f "${root}/tools/review-result/clip.jq" "${result}")" \
+    || fail "clip filter failed"
+  printf '%s\n' "${output}" \
+    | jq -r '.plan | map("\(.label) (\(.length)>\(.max))") | join(", ")' \
+    || fail "clip plan could not be read"
+  printf '%s\n' "${output}" | jq -r '.result' > "${result}.clipped" \
+    || fail "clipped result could not be written"
+  mv "${result}.clipped" "${result}"
+}
+
+python3 - "${workdir}/pr.json" "${workdir}/bt.json" <<'PY'
+import json
+import sys
+
+pr_result = {
+    "schema_version": 1,
+    "summary": "No findings.",
+    "changes": [{"file": "src/Foo.cs", "description": "Updated the code."}],
+    "findings": [],
+    "residual_risks": ["risk " * 66 + "xx"],  # 332 characters
+    # Extra nested arrays produce integer-only path segments and must not be
+    # treated as limit keys or clipped by the clip filter.
+    "metadata": [["x" * 350]],
+}
+bt_result = {
+    "schema_version": 1,
+    "rules_changes_detected": True,
+    "summary": "Reviewed rules changes.",
+    "changes": [{
+        "file": "docs/rules/movement.md",
+        "classification": "tabletop_mechanics",
+        "description": "Clarified movement rules.",
+    }],
+    "findings": [{
+        "file": "docs/rules/movement.md",
+        "verdict": "compliant",
+        "change": "Updated movement text.",
+        "expected": "Matches Total Warfare.",
+        "rule_reference": "Total Warfare " * 18,  # 252 characters
+    }],
+}
+assert len(pr_result["residual_risks"][0]) == 332
+assert len(bt_result["findings"][0]["rule_reference"]) == 252
+for path, data in zip(sys.argv[1:], (pr_result, bt_result)):
+    with open(path, "w", encoding="utf-8") as file:
+        json.dump(data, file)
+PY
+
+pr_result="${workdir}/pr.json"
+problems="$(jq -r -f "${root}/tools/review-result/pr-review-validate.jq" "${pr_result}")"
+[ "${problems}" = "residual_risks[0]" ] \
+  || fail "expected the 332-character residual risk to fail validation before clipping, got '${problems}'"
+
+clipped="$(clip_result "${root}/tools/review-result/pr-review-limits.json" "${pr_result}")"
+[ "${clipped}" = "residual_risks[0] (332>300)" ] \
+  || fail "unexpected clip plan: '${clipped}'"
+[ "$(jq -r '.residual_risks[0] | length' "${pr_result}")" = "300" ] \
+  || fail "residual risk was not clipped to 300 characters"
+[ "$(jq -r '.residual_risks[0] | endswith("…")' "${pr_result}")" = "true" ] \
+  || fail "clipped residual risk is missing the truncation marker"
+[ "$(jq -r '.metadata[0][0] | length' "${pr_result}")" = "350" ] \
+  || fail "numeric-keyed nested path was modified"
+
+problems="$(jq -r -f "${root}/tools/review-result/pr-review-validate.jq" "${pr_result}")"
+blocking="$(jq '[.findings[] | select(.priority == "P0" or .priority == "P1")] | length' "${pr_result}")"
+advisory="$(jq '[.findings[] | select(.priority != "P0" and .priority != "P1")] | length' "${pr_result}")"
+verdict="error"
+if [ -z "${problems}" ]; then
+  if [ "${blocking}" -gt 0 ]; then verdict="blocking"
+  elif [ "${advisory}" -gt 0 ]; then verdict="advisory"
+  else verdict="clean"; fi
+fi
+[ "${verdict}" = "clean" ] \
+  || fail "expected a clean verdict after clipping, got '${verdict}' (${problems})"
+
+bt_result="${workdir}/bt.json"
+problems="$(jq -r -f "${root}/tools/review-result/bt-rules-review-validate.jq" "${bt_result}")"
+[ "${problems}" = "findings[0]" ] \
+  || fail "expected the over-long rule reference to fail validation before clipping, got '${problems}'"
+
+clipped="$(clip_result "${root}/tools/review-result/bt-rules-review-limits.json" "${bt_result}")"
+[ "${clipped}" = "findings[0].rule_reference (252>200)" ] \
+  || fail "unexpected bt-rules clip plan: '${clipped}'"
+[ "$(jq -r '.findings[0].rule_reference | length' "${bt_result}")" = "200" ] \
+  || fail "rule reference was not clipped to 200 characters"
+problems="$(jq -r -f "${root}/tools/review-result/bt-rules-review-validate.jq" "${bt_result}")"
+[ -z "${problems}" ] || fail "bt-rules result still invalid after clipping: ${problems}"
+
+echo "PASS: over-long review result strings are clipped and the reviews stay valid"
+'''
+
+[tasks.validate-workflows]
+shell = "bash -c"
+description = "Parses every workflow YAML file"
+run = '''
+python3 -c "import yaml,glob; [yaml.safe_load(open(f, encoding='utf-8')) for f in glob.glob('.github/workflows/*.yml')]; print('yaml ok')"
+'''

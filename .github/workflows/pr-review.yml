@@ -18,7 +18,8 @@ name: PR Review
 # Automatic reviews only run for PRs targeting the default branch; a maintainer
 # can request a review of any open PR with the command. In both cases the live
 # PR is resolved before any secret is read or any checkout happens, the trusted
-# base revision is checked out first, every tool is installed from it, and only
+# base revision is checked out first, every repo-local tool is installed from
+# it, shared tooling/tasks come from the pinned Sanet.Forge revision, and only
 # then is the PR head fetched as read-only data. The head is always fetched by
 # immutable SHA, never by a mutable branch or PR ref, and for `/code-review`
 # the command must be newer than the commit it approves (a best-effort check
@@ -181,8 +182,10 @@ jobs:
           fi
 
       # The base SHA is always a commit on the base branch, so it is trusted for
-      # both entry points. Everything installed below comes from this tree.
-      - name: Checkout base revision for tooling
+      # both entry points. Repo-local tooling (reviewer definition, checklist,
+      # AGENTS.md/README.md conventions) comes from this tree; shared tooling
+      # and tasks come from the pinned Sanet.Forge workflow revision.
+      - name: Checkout base revision for repo-local tooling
         if: steps.gate.outputs.is_command == 'true'
         uses: actions/checkout@v7
         with:
@@ -190,12 +193,22 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      - name: Checkout shared Sanet.Forge tooling
+        if: steps.gate.outputs.is_command == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .sanet-forge
+          fetch-depth: 1
+          persist-credentials: false
+
       # The reviewer definition, its checklist and the AGENTS.md/README.md
-      # conventions it reads are part of the trusted tooling, exactly like
-      # mise.toml: they are read from the base revision, never from the PR head,
-      # so a fork cannot supply its own reviewer or weaken the rules. On the PR
-      # that first adds them they are therefore absent here, and the check stops
-      # on purpose until the change is merged.
+      # conventions it reads are part of the trusted repo-local tooling: they
+      # are read from the base revision, never from the PR head, so a fork
+      # cannot supply its own reviewer or weaken the rules. On the PR that first
+      # adds them they are therefore absent here, and the check stops on purpose
+      # until the change is merged.
       - name: Verify the reviewer is in the base revision
         if: steps.gate.outputs.is_command == 'true'
         env:
@@ -238,32 +251,26 @@ jobs:
             exit 1
           fi
 
-      - name: Install mise tools (base revision only)
+      - name: Install mise tools (shared tooling)
         if: steps.gate.outputs.is_command == 'true'
         uses: jdx/mise-action@v5
+        with:
+          working_directory: .sanet-forge
 
       - name: Install OpenCode CLI
         if: steps.gate.outputs.is_command == 'true'
-        run: |
-          if grep -q '^\[tasks\.install-opencode\]' mise.toml; then
-            mise run install-opencode
-          else
-            # Bootstrap for base revisions that predate the install-opencode
-            # task: take the newest release and let the V2 check below gate it.
-            echo "::warning::mise.toml on this base revision has no install-opencode task; bootstrapping the latest CLI release."
-            npm install -g @opencode/cli@latest
-          fi
+        run: mise -C .sanet-forge run install-opencode
 
       # The CLI version is pinned once, in the `install-opencode` task in
-      # mise.toml, and installed by the step above. The agent's `permissions`
-      # ruleset is a V2 feature: V1 (the `opencode-ai` npm package) spells it
-      # `permission` and silently drops anything else, so a wrong major version
-      # would run the reviewer unrestricted.
+      # Sanet.Forge's mise.toml, and installed by the step above. The agent's
+      # `permissions` ruleset is a V2 feature: V1 (the `opencode-ai` npm
+      # package) spells it `permission` and silently drops anything else, so a
+      # wrong major version would run the reviewer unrestricted.
       - name: Verify OpenCode CLI is V2
         if: steps.gate.outputs.is_command == 'true'
         run: |
           if ! command -v opencode > /dev/null 2>&1; then
-            echo "::error::The OpenCode CLI is missing. It is installed by the install-opencode task in mise.toml, but tooling here comes from the base revision, so the pin only takes effect once this change is merged."
+            echo "::error::The OpenCode CLI is missing. It is installed by the install-opencode task in Sanet.Forge's mise.toml."
             exit 1
           fi
           version="$(opencode --version 2>&1 | tr -d '\r')"
@@ -273,6 +280,10 @@ jobs:
             echo "::error::${version} is not OpenCode V2; the agent permissions would be ignored."
             exit 1
           fi
+
+      - name: Remove shared tooling checkout
+        if: steps.gate.outputs.is_command == 'true'
+        run: rm -rf .sanet-forge
 
       # A `/code-review` command approves the head that existed when it was
       # written. If the PR head moved after that, the approval no longer covers
@@ -598,14 +609,19 @@ jobs:
       has_findings: ${{ steps.verdict.outputs.has_findings }}
       post_comment: ${{ steps.verdict.outputs.post_comment }}
     steps:
-      # The report job reads the shared clip/validation filters from the
-      # trusted base revision, never from the PR head.
-      - name: Checkout base revision for review result tooling
+      # The report job checks out the pinned Sanet.Forge workflow revision so
+      # the shared clip/validation filters and tasks are available regardless
+      # of what the consuming repository contains.
+      - name: Checkout shared review result tooling
         uses: actions/checkout@v7
         with:
-          ref: ${{ needs.review.outputs.base_sha }}
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
           fetch-depth: 1
           persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
 
       - name: Download result artifact
         uses: actions/download-artifact@v8
@@ -708,32 +724,19 @@ jobs:
             # The model cannot count characters reliably. Clip the display
             # strings to the documented limits and keep the review, instead of
             # discarding an otherwise valid verdict over a few characters.
-            # Detection and rewriting share one jq program: the plan that names
-            # clipped fields is also what sets their clipped values, so the two
-            # cannot drift apart.
-            clipped_output="$(jq -c \
-              --slurpfile limits tools/review-result/pr-review-limits.json \
-              -f tools/review-result/clip.jq "${result}" 2>/dev/null || true)"
-            if [ -n "${clipped_output}" ]; then
-              clipped="$(jq -r '.plan | map("\(.label) (\(.length)>\(.max))") | join(", ")' \
-                <<<"${clipped_output}" 2>/dev/null || true)"
-              if [ -n "${clipped}" ]; then
-                echo "::warning::Clipped over-long result fields: ${clipped}"
-                if jq -r '.result' <<<"${clipped_output}" > "${result}.clipped" 2>/dev/null; then
-                  mv "${result}.clipped" "${result}"
-                else
-                  rm -f "${result}.clipped"
-                fi
-              fi
-            fi
+            # The shared mise task uses tools/review-result/clip.jq so detection
+            # and rewriting derive from the same limit definition.
+            LIMITS_FILE="tools/review-result/pr-review-limits.json" \
+            RESULT_FILE="${result}" \
+              mise run review-result-clip || true
 
             # Anything still wrong is structural. Name the offending paths
             # instead of reporting a bare "schema validation failed". If the
             # filter itself fails, that is an error too: falling through would
             # derive a verdict from a document we could not validate.
             problems=""
-            if ! problems="$(jq -r -f tools/review-result/pr-review-validate.jq \
-              "${result}" 2>/dev/null)"; then
+            if ! problems="$(VALIDATOR_FILE="tools/review-result/pr-review-validate.jq" \
+              RESULT_FILE="${result}" mise run review-result-validate 2>/dev/null)"; then
               reason="result could not be validated (schema filter failed)"
             elif [ -n "${problems}" ]; then
               reason="result failed schema validation: ${problems}"
