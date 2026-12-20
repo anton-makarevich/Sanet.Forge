@@ -1,0 +1,80 @@
+name: PR Version Check
+
+# Reusable version gate: fails when a pull request leaves the declared version
+# unchanged relative to its base branch. Callers own the triggers, branch/path
+# filters, concurrency, and permissions.
+
+on:
+  workflow_call:
+    inputs:
+      version_file:
+        description: MSBuild props file containing the version property
+        required: false
+        type: string
+        default: Directory.Build.props
+      version_property:
+        description: MSBuild property element holding the version
+        required: false
+        type: string
+        default: VersionPrefix
+
+permissions:
+  contents: read
+
+jobs:
+  check-version:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Compare versions
+        env:
+          VERSION_FILE: ${{ inputs.version_file }}
+          VERSION_PROPERTY: ${{ inputs.version_property }}
+          BASE_REF: ${{ github.base_ref || 'main' }}
+        run: |
+          set -euo pipefail
+
+          if [ ! -f "${VERSION_FILE}" ]; then
+            echo "::error::Version file not found: ${VERSION_FILE}" >&2
+            exit 1
+          fi
+
+          read_version() {
+            local content="$1"
+            local label="$2"
+            local version
+            version="$(printf '%s\n' "${content}" \
+              | grep -m1 "<${VERSION_PROPERTY}>" \
+              | sed "s/.*<${VERSION_PROPERTY}>\(.*\)<\/${VERSION_PROPERTY}>.*/\1/" \
+              || true)"
+            if [ -z "${version}" ]; then
+              echo "::error::Could not find <${VERSION_PROPERTY}> in ${VERSION_FILE} on ${label}." >&2
+              exit 1
+            fi
+            printf '%s\n' "${version}"
+          }
+
+          current_content="$(cat "${VERSION_FILE}")"
+          current_version="$(read_version "${current_content}" 'the current branch')"
+
+          if ! base_content="$(git show "origin/${BASE_REF}:${VERSION_FILE}" 2>/dev/null)"; then
+            echo "::error::Could not read ${VERSION_FILE} from origin/${BASE_REF}." >&2
+            exit 1
+          fi
+          base_version="$(read_version "${base_content}" "origin/${BASE_REF}")"
+
+          echo "Current: ${current_version}"
+          echo "Base (${BASE_REF}): ${base_version}"
+          if [ "${current_version}" = "${base_version}" ]; then
+            echo "::error::${VERSION_PROPERTY} (${current_version}) must be bumped before merging into ${BASE_REF}."
+            exit 1
+          fi
+          echo "Version differs — check passed."
