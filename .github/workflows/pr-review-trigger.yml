@@ -2,8 +2,9 @@ name: PR Review (self)
 
 # Automatic and `/code-review` PR review for Sanet.Forge itself. The shared
 # reusable workflow owns the review and publication logic; this wrapper owns the
-# triggers, cancellation policy, permissions, and Sanet.Forge convention
-# headings/prompt. See `.github/workflows/pr-review.yml` for the trust model.
+# triggers, eligibility gate, cancellation policy, permissions, and Sanet.Forge
+# convention headings/prompt. See `.github/workflows/pr-review.yml` for the
+# trust model.
 
 on:
   pull_request:
@@ -14,48 +15,67 @@ on:
 
 permissions: {}
 
-concurrency:
-  # Every comment on a PR fires `issue_comment`. Skipped events must not enter
-  # the shared PR group and cancel a pending or in-progress valid review; they
-  # get a unique group derived from the run id instead. Only a pull_request
-  # event that will actually run a review may supersede a review.
-  group: >-
-    pr-review-${{
-      (github.event_name == 'pull_request' &&
-       (github.event.action != 'edited' || github.event.changes.base != null) &&
-       github.event.pull_request.draft == false &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       !startsWith(github.event.pull_request.head.ref, 'agent/') &&
-       github.event.pull_request.number) ||
-      (github.event_name == 'issue_comment' &&
-       github.event.issue.pull_request != null &&
-       startsWith(github.event.comment.body, '/code-review') &&
-       github.event.comment.user.type != 'Bot' &&
-       contains(fromJson('["OWNER","MEMBER"]'), github.event.comment.author_association) &&
-       github.event.issue.number) ||
-      format('ignored-{0}', github.run_id)
-    }}
-  cancel-in-progress: >-
-    ${{ github.event_name == 'pull_request' &&
-        (github.event.action != 'edited' || github.event.changes.base != null) &&
-        github.event.pull_request.draft == false &&
-        github.event.pull_request.head.repo.full_name == github.repository &&
-        !startsWith(github.event.pull_request.head.ref, 'agent/') }}
-
 jobs:
+  command_gate:
+    # Cheap gate with no checkout and no secrets. It applies the reusable
+    # workflow's first-word `/code-review` rule (accepting leading whitespace)
+    # and the same event eligibility so invalid commands never enter the shared
+    # concurrency group or invoke the reusable workflow.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      eligible: ${{ steps.gate.outputs.eligible }}
+    steps:
+      - name: Check review eligibility
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REPO: ${{ github.repository }}
+          ACTION: ${{ github.event.action }}
+          CHANGES_BASE: ${{ github.event.changes.base != null }}
+          IS_DRAFT: ${{ github.event.pull_request.draft }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_IS_PR: ${{ github.event.issue.pull_request != null }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+        run: |
+          set -euo pipefail
+          eligible=false
+          if [ "${EVENT_NAME}" = "pull_request" ]; then
+            if { [ "${ACTION}" != "edited" ] || [ "${CHANGES_BASE}" = "true" ]; } \
+                && [ "${IS_DRAFT}" != "true" ] \
+                && [ -n "${HEAD_REPO}" ] && [ "${HEAD_REPO}" = "${REPO}" ] \
+                && [[ "${HEAD_REF}" != agent/* ]] \
+                && [[ "${PR_NUMBER}" =~ ^[0-9]+$ ]]; then
+              eligible=true
+            fi
+          elif [ "${EVENT_NAME}" = "issue_comment" ]; then
+            first_line="${COMMENT_BODY%%$'\n'*}"
+            first_line="${first_line#"${first_line%%[![:space:]]*}"}"
+            if [ "${ISSUE_IS_PR}" = "true" ] \
+                && [ "${COMMENT_USER_TYPE}" != "Bot" ] \
+                && [[ "${COMMENT_ASSOCIATION}" =~ ^(OWNER|MEMBER)$ ]] \
+                && [[ "${first_line}" =~ ^/code-review([[:space:]]|$) ]] \
+                && [[ "${ISSUE_NUMBER}" =~ ^[0-9]+$ ]]; then
+              eligible=true
+            fi
+          fi
+          echo "eligible=${eligible}" >> "$GITHUB_OUTPUT"
+
   pr-review:
-    if: |
-      (github.event_name == 'pull_request' &&
-       (github.event.action != 'edited' || github.event.changes.base != null) &&
-       github.event.pull_request.draft == false &&
-       github.event.pull_request.head.repo.full_name == github.repository &&
-       !startsWith(github.event.pull_request.head.ref, 'agent/')) ||
-      (github.event_name == 'issue_comment' &&
-       github.event.issue.pull_request != null &&
-       startsWith(github.event.comment.body, '/code-review') &&
-       github.event.comment.user.type != 'Bot' &&
-       contains(fromJson('["OWNER","MEMBER"]'), github.event.comment.author_association))
-    uses: ./.github/workflows/pr-review.yml
+    needs: command_gate
+    if: needs.command_gate.outputs.eligible == 'true'
+    concurrency:
+      # Only eligible reviews enter this group. A valid pull_request event may
+      # supersede an in-progress review; an owner command waits its turn.
+      group: pr-review-${{ github.event.pull_request.number || github.event.issue.number }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    uses: $/.github/workflows/pr-review.yml
     permissions:
       actions: read
       contents: read

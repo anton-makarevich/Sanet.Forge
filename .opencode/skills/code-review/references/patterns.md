@@ -28,8 +28,11 @@ Expressions interpolated directly into a `run:` script are evaluated as code.
 
 ### Pattern: Pinned Read-Only PR Head
 
-Privileged jobs should install trusted tooling first, then fetch the PR head by
-immutable SHA as data.
+Review, validation, remediation, and publishing jobs should install trusted
+tooling first, then fetch the PR head by immutable SHA as data. The
+owner-triggered `/oc` implementation agent is the documented exception: it
+runs on a same-repository worktree with a scoped run token while forks are
+refused and PATs stay isolated.
 
 ```yaml
 # GOOD: immutable SHA and no execution

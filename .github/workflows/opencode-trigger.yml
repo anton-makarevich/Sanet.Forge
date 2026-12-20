@@ -2,8 +2,9 @@ name: opencode (self)
 
 # Interactive `/oc` agent for Sanet.Forge itself. The shared reusable workflow
 # owns the command/fork/stale-command gates, tooling install, and publication;
-# this wrapper only supplies the triggers, concurrency policy, permissions, and
-# secrets. See `.github/workflows/opencode.yml` for the trust model.
+# this wrapper owns the triggers, eligibility gate, concurrency policy,
+# permissions, and secrets. See `.github/workflows/opencode.yml` for the trust
+# model.
 
 on:
   issue_comment:
@@ -11,28 +12,58 @@ on:
   pull_request_review_comment:
     types: [created]
 
-concurrency:
-  # One agent run per issue/PR: two runs on the same branch would race on push.
-  group: opencode-${{ github.event.issue.number || github.event.pull_request.number }}
-  cancel-in-progress: false
-
 permissions: {}
 
 jobs:
+  command_gate:
+    # Cheap gate with no checkout and no secrets. It parses the comment with
+    # the same leading-whitespace and command-word rules as the reusable
+    # triage step so ineligible comments never enter the shared concurrency
+    # group or invoke the reusable workflow.
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    outputs:
+      eligible: ${{ steps.gate.outputs.eligible }}
+    steps:
+      - name: Check /oc command
+        id: gate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          COMMENT_BODY: ${{ github.event.comment.body }}
+          COMMENT_USER_TYPE: ${{ github.event.comment.user.type }}
+          COMMENT_ASSOCIATION: ${{ github.event.comment.author_association }}
+        run: |
+          set -euo pipefail
+          eligible=false
+          number=""
+          if [ "${EVENT_NAME}" = "issue_comment" ]; then
+            number="${ISSUE_NUMBER}"
+          elif [ "${EVENT_NAME}" = "pull_request_review_comment" ]; then
+            number="${PR_NUMBER}"
+          fi
+          first_line="${COMMENT_BODY%%$'\n'*}"
+          first_line="${first_line#"${first_line%%[![:space:]]*}"}"
+          if [[ "${number}" =~ ^[0-9]+$ ]] \
+              && [ "${COMMENT_USER_TYPE}" != "Bot" ] \
+              && [ "${COMMENT_ASSOCIATION}" = "OWNER" ] \
+              && [[ "${first_line}" =~ ^/oc([[:space:]]|$) ]]; then
+            eligible=true
+          fi
+          echo "eligible=${eligible}" >> "$GITHUB_OUTPUT"
+
   opencode:
-    # Cheap caller-side pre-filter so ordinary comments do not invoke the
-    # reusable workflow with secrets/permissions. The shared workflow remains
-    # the authority for the first-word `/oc`, non-bot, OWNER, fork and
-    # stale-command checks before any privileged step.
-    if: |
-      (
-        (github.event_name == 'issue_comment' && github.event.issue.number != null) ||
-        (github.event_name == 'pull_request_review_comment' && github.event.pull_request.number != null)
-      ) &&
-      contains(github.event.comment.body, '/oc') &&
-      github.event.comment.user.type != 'Bot' &&
-      github.event.comment.author_association == 'OWNER'
-    uses: ./.github/workflows/opencode.yml
+    needs: command_gate
+    if: needs.command_gate.outputs.eligible == 'true'
+    concurrency:
+      # Only eligible owner commands enter this group, so ordinary comments
+      # cannot replace a pending command run. One run per issue/PR: two runs on
+      # the same branch would race on push.
+      group: opencode-${{ github.event.issue.number || github.event.pull_request.number }}
+      cancel-in-progress: false
+    uses: $/.github/workflows/opencode.yml
     permissions:
       actions: read
       contents: write

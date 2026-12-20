@@ -9,9 +9,9 @@ changes. Items are ordered by risk severity.
 
 - [ ] **Untrusted input** - Are PR head, issue, comment, artifact, and file contents treated as untrusted data?
 - [ ] **Expression injection** - Are `github.event.*`, inputs, and other untrusted values passed through `env:` instead of interpolated into `run:` scripts?
-- [ ] **Checkout trust** - Does any privileged job check out or execute PR-head code?
+- [ ] **Checkout trust** - Does any privileged review/validation/publishing job check out or execute PR-head code? (The owner-triggered `/oc` implementation agent is the documented exception.)
 - [ ] **Fork safety** - Are fork PRs refused or kept away from secrets and write tokens?
-- [ ] **PAT isolation** - Do PATs/write tokens stay out of agent-controlled worktrees and untrusted steps?
+- [ ] **PAT isolation** - Do PATs stay out of agent-controlled worktrees and untrusted steps?
 - [ ] **`pull_request_target`** - Does it avoid checking out repository content?
 - [ ] **Pinning** - Are actions, reusable workflows, and fetched commits pinned to reviewed immutable refs/SHAs?
 - [ ] **Secrets** - Are secrets forwarded only where needed and never logged or committed?

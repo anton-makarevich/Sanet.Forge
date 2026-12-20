@@ -35,9 +35,16 @@ regression CI.
 
 ## Workflow trust model
 
-- Workflows that hold write credentials or PATs must not execute PR-controlled
-  code in the privileged job. Install trusted tooling from the default branch
-  or the pinned workflow revision, then fetch PR content read-only as data.
+- Workflows that perform automated review, validation, remediation, publishing,
+  or other privileged work must not execute PR-controlled code while holding
+  write credentials or PATs. Install trusted tooling from the default branch or
+  the pinned workflow revision, then fetch PR content read-only as data.
+- The owner-triggered `/oc` implementation agent is the intentional exception:
+  it runs on same-repository issue/PR worktrees with a scoped `GITHUB_TOKEN`.
+  Forks are refused before checkout, the run token cannot write
+  `.github/workflows/**`, and PATs (`OPENCODE_BOT_TOKEN`, `RELEASE_TOKEN`) stay
+  out of the agent worktree; publication runs in a separate fresh-runner job.
+  Do not describe the agent's run token as read-only.
 - Keep least-privilege `permissions:` on every job. The caller passes only the
   permissions and secrets the reusable workflow needs.
 - Publishing runs in a separate fresh-runner job via a patch artifact; PATs

@@ -125,10 +125,12 @@ Cite the relevant `AGENTS.md` or `README.md` rule in the finding.
 
 ### Trust boundaries
 
-- Flag privileged workflows that check out or execute PR-head code, run PR
-  scripts, or consume untrusted artifacts without an explicit trust boundary.
+- Flag privileged review, validation, remediation, or publishing workflows that
+  check out or execute PR-head code without an explicit trust boundary. The
+  owner-triggered `/oc` implementation agent is the documented exception and
+  must keep fork refusal, scoped run-token limits, and PAT isolation.
 - Flag fork PRs being allowed to reach secrets or write tokens.
-- Flag PATs or write credentials exposed to agent-controlled worktrees.
+- Flag PATs exposed to agent-controlled worktrees or untrusted steps.
 - Flag stale-command or stale-head/base checks that are missing or fail open.
 
 ### Reusable workflow contract

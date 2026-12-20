@@ -1,5 +1,5 @@
 ---
-name: GitHub Actions and Automation Code Review
+name: code-review
 description: "Review GitHub Actions workflows, reusable workflows, shell scripts, jq filters, and mise tooling for correctness, security, trust-boundary violations, and behavioral regressions. USE FOR: reviewing a pull request or patch in Sanet.Forge or another CI/automation repository; checking workflow permissions, secret exposure, untrusted-input handling, shell/jq robustness, and workflow_call contracts. DO NOT USE FOR: application code in unrelated stacks; generic tasks that do not need this guidance."
 compatibility: "Works for reusable workflows, caller wrappers, shared shell/jq tooling, and infrastructure documentation."
 metadata:
@@ -36,9 +36,9 @@ with this repository. Update it deliberately, in its own change.
 ## Key Review Patterns
 
 ### Trust boundaries
-- Privileged jobs must not check out or execute PR-head code; fetch PR content as read-only data pinned by immutable SHA.
+- Review, validation, remediation, and publishing jobs must not check out or execute PR-head code; fetch PR content as read-only data pinned by immutable SHA. The owner-triggered `/oc` implementation agent is the documented exception: forks are refused, the run token cannot write workflows, and PATs stay isolated.
 - Fork PRs must not reach secrets or write tokens; `pull_request_target` must not check out repository content.
-- PATs and write credentials stay out of agent-controlled worktrees; publishing runs on a fresh runner from a patch artifact.
+- PATs and write tokens required for publication stay out of agent-controlled worktrees; publishing runs on a fresh runner from a patch artifact.
 - Commands must be first-word, non-bot, authorized, and newer than the reviewed commit where applicable.
 
 ### Permissions and secrets
