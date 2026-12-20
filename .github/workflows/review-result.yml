@@ -1,0 +1,37 @@
+name: Review Result Regression
+
+permissions:
+  contents: read
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/pr-review.yml'
+      - '.github/workflows/review-result.yml'
+      - 'mise.toml'
+      - 'tools/review-result/**'
+  push:
+    branches:
+      - main
+    paths:
+      - '.github/workflows/pr-review.yml'
+      - '.github/workflows/review-result.yml'
+      - 'mise.toml'
+      - 'tools/review-result/**'
+  workflow_dispatch:
+
+jobs:
+  clip-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
+      - name: Verify over-long result fields are clipped, not rejected
+        run: mise run test-review-result

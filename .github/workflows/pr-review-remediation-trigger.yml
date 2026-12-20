@@ -211,6 +211,10 @@ jobs:
               check_error="Review run ${candidate} was generated against base \`${meta_base}\`, but pull request #${PR_NUMBER} now targets \`${base_sha}\`. Run \`/code-review\` for the current base and retry \`/remediate-review\`."
               return 1
             fi
+            # Validate only the structure here. Review display string length
+            # limits are enforced (and clipped) by the PR Review workflow; a
+            # review artifact with over-long display strings must stay
+            # remediable instead of failing this command.
             if [ "$(wc -c < "${result}")" -gt 100000 ] || ! jq -e -s '
                   length == 1 and (.[0] |
                     type == "object" and .schema_version == 1

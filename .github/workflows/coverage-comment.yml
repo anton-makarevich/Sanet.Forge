@@ -330,15 +330,33 @@ jobs:
         with:
           global-json-file: global.json
 
+      - name: Checkout shared Sanet.Forge tooling
+        if: steps.pr-diff.outputs.proceed == 'true' && steps.coverage.outputs.ready == 'true'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .sanet-forge
+          fetch-depth: 1
+          persist-credentials: false
+
       - name: Setup Mise
         if: steps.pr-diff.outputs.proceed == 'true' && steps.coverage.outputs.ready == 'true'
         uses: jdx/mise-action@v5
         with:
           install: false
+          working_directory: .sanet-forge
 
       - name: Install Cocodif
         if: steps.pr-diff.outputs.proceed == 'true' && steps.coverage.outputs.ready == 'true'
-        run: mise run install-cocodif
+        run: |
+          set -euo pipefail
+          mise trust .sanet-forge/mise.toml >/dev/null 2>&1 || true
+          mise -C .sanet-forge run install-cocodif
+
+      - name: Remove shared tooling checkout
+        if: steps.pr-diff.outputs.proceed == 'true' && steps.coverage.outputs.ready == 'true'
+        run: rm -rf .sanet-forge
 
       - name: Verify Cocodif CLI
         if: steps.pr-diff.outputs.proceed == 'true' && steps.coverage.outputs.ready == 'true'

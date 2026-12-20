@@ -107,13 +107,30 @@ Policy, job execution, and workflow logic live here.
 - `test-coverage-agent.yml` accepts `pr_number`, `head_sha`, `base_sha`,
   `report_artifact`, and the same three secrets.
 
+## Shared tooling (`mise.toml`)
+
+Shared dependencies and commands live in this repository's `mise.toml`:
+
+- Tools: `gh`, `jq`, `uv`.
+- Tasks: `install-opencode`, `install-serena`, `update-serena`,
+  `install-cocodif`, `review-result-clip`, `review-result-validate`,
+  `test-review-result`, and `validate-workflows`.
+
+Reusable workflows check out Sanet.Forge at the pinned workflow revision using
+`job.workflow_repository` / `job.workflow_sha` and invoke these tasks from that
+checkout, so consuming repositories do not need to duplicate shared dependency
+versions or shared commands in their own `mise.toml`. Locally, run `mise install`
+and then any task with `mise run <task>`.
+
 ## Repository contract
 
 These reusable workflows expect the consuming repository to provide the
 repo-local pieces they operate on:
 
-- `mise.toml` tasks: `install-opencode`, `install-skills`, `install-serena`,
-  `install-cocodif` (coverage only), and `analyzer-gate` (remediation only).
+- `mise.toml` repo-local tasks: `install-skills` (agent workflows) and
+  `analyzer-gate` (remediation validation). Shared tasks such as
+  `install-opencode`, `install-serena`, and `install-cocodif` come from
+  Sanet.Forge's `mise.toml`.
 - `AGENTS.md` and repository-local `AGENTS.md`/`Directory.Build.props`
   conventions, plus the headings passed via `agents_md_headings` and
   `readme_headings`.
@@ -128,7 +145,8 @@ repo-local pieces they operate on:
 
 The agent definitions, skills, and repository instructions remain repo-local:
 their content differs between projects even though the workflow mechanics are
-shared.
+shared. Shared review-result filters and limits live in this repository under
+`tools/review-result/` and are used by the workflow's own checkout.
 
 ## Required secrets
 
@@ -148,7 +166,13 @@ each consuming repository (or at the organization level where appropriate).
 Workflow files are plain YAML and can be checked locally:
 
 ```bash
-python -c "import yaml,glob; [yaml.safe_load(open(f, encoding='utf-8')) for f in glob.glob('.github/workflows/*.yml')]"
+mise run validate-workflows
+```
+
+The shared clipping and validation logic has its own regression check:
+
+```bash
+mise run test-review-result
 ```
 
 ## License
