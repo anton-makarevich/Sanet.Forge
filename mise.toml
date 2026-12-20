@@ -18,6 +18,17 @@ npm install -g @opencode/cli@2.4.4
 opencode --version
 """
 
+[tasks.install-skills]
+shell = "bash -c"
+description = "Installs repository-local skills for the agent workflows"
+run = """
+if [ -d skills ]; then
+  npx -y skills@1.11.0 add ./skills --agent claude-code opencode -y
+else
+  echo "No repository-local skills to install."
+fi
+"""
+
 [tasks.install-serena]
 shell = "bash -c"
 description = "Installs the Serena MCP server via uv tool install"

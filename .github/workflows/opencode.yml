@@ -177,6 +177,7 @@ jobs:
       issues: write
     outputs:
       has_changes: ${{ steps.collect.outputs.has_changes }}
+      resume_pr: ${{ steps.collect.outputs.resume_pr }}
       upload_outcome: ${{ steps.upload.outcome }}
       head_before: ${{ steps.branch.outputs.head_before }}
       head_ref: ${{ needs.triage.outputs.head_ref }}
@@ -524,6 +525,10 @@ jobs:
         env:
           HEAD_BEFORE: ${{ steps.branch.outputs.head_before }}
           SUMMARY_FILE: ${{ steps.request.outputs.summary_file }}
+          IS_PR: ${{ needs.triage.outputs.is_pr }}
+          BASE_REF: ${{ needs.triage.outputs.base_ref }}
+          HEAD_REF: ${{ needs.triage.outputs.head_ref }}
+          EXISTING_BRANCH_SHA: ${{ needs.triage.outputs.branch_sha }}
         run: |
           set -euo pipefail
           result="${RUNNER_TEMP}/opencode-result"
@@ -542,10 +547,30 @@ jobs:
             --cached "${HEAD_BEFORE}" > "${result}/changes.patch"
 
           if [ ! -s "${result}/changes.patch" ]; then
+            resume_pr=false
+            if [ "${IS_PR}" = "false" ] \
+                && [[ "${EXISTING_BRANCH_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
+                && [ "$(git rev-parse HEAD)" = "${HEAD_BEFORE}" ]; then
+              # Existing issue branch: if no new patch was produced and it has
+              # no open pull request, let the publisher finish the handoff from
+              # the previously pushed commits instead of requiring a new change.
+              open_prs="$(gh pr list --head "${HEAD_REF}" --state open --json number --jq 'length' 2>/dev/null || true)"
+              ahead_by="$(gh api "repos/${GITHUB_REPOSITORY}/compare/${BASE_REF}...${HEAD_REF}" --jq '.ahead_by // empty' 2>/dev/null || true)"
+              if [ "${open_prs}" = "0" ] && [[ "${ahead_by}" =~ ^[0-9]+$ ]] && [ "${ahead_by}" -gt 0 ]; then
+                resume_pr=true
+                printf '%s\n' "${HEAD_BEFORE}" > "${result}/resume.txt"
+                git log -1 --pretty=%s "${HEAD_BEFORE}" > "${result}/subject.txt"
+                if [ -n "${SUMMARY_FILE:-}" ] && [ -s "${SUMMARY_FILE}" ]; then
+                  cp "${SUMMARY_FILE}" "${result}/summary.md"
+                fi
+              fi
+            fi
             echo "has_changes=false" >> "$GITHUB_OUTPUT"
+            echo "resume_pr=${resume_pr}" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           echo "has_changes=true" >> "$GITHUB_OUTPUT"
+          echo "resume_pr=false" >> "$GITHUB_OUTPUT"
 
           # Keep the agent's last commit subject for the published commit and
           # the pull request title.
@@ -560,7 +585,7 @@ jobs:
 
       - name: Upload the agent result
         id: upload
-        if: steps.collect.outputs.has_changes == 'true'
+        if: steps.collect.outputs.has_changes == 'true' || steps.collect.outputs.resume_pr == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: opencode-result
@@ -576,7 +601,8 @@ jobs:
         if: >-
           always() &&
           steps.branch.outputs.branch_created == 'true' &&
-          steps.collect.outputs.has_changes != 'true'
+          steps.collect.outputs.has_changes != 'true' &&
+          steps.collect.outputs.resume_pr != 'true'
         env:
           HEAD_REF: ${{ needs.triage.outputs.head_ref }}
           EXPECTED_SHA: ${{ steps.branch.outputs.head_before }}
@@ -606,7 +632,8 @@ jobs:
       - name: Report the result
         if: >-
           always() &&
-          (steps.collect.outputs.has_changes != 'true' || steps.upload.outcome != 'success')
+          ((steps.collect.outputs.has_changes != 'true' && steps.collect.outputs.resume_pr != 'true') ||
+           steps.upload.outcome != 'success')
         env:
           NUMBER: ${{ needs.triage.outputs.number }}
           HEAD_REF: ${{ needs.triage.outputs.head_ref }}
@@ -765,7 +792,7 @@ jobs:
     # keep this privileged job alive after cancellation and let it push a
     # superseded head, and a failed job has no artifact to download. The
     # separate cleanup job removes the branch either run leaves behind.
-    if: ${{ !cancelled() && needs.opencode.result == 'success' && needs.opencode.outputs.has_changes == 'true' }}
+    if: ${{ !cancelled() && needs.opencode.result == 'success' && (needs.opencode.outputs.has_changes == 'true' || needs.opencode.outputs.resume_pr == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -805,6 +832,7 @@ jobs:
           HEAD_BEFORE: ${{ needs.opencode.outputs.head_before }}
           BASE_REF: ${{ needs.opencode.outputs.base_ref }}
           IS_PR: ${{ needs.opencode.outputs.is_pr }}
+          RESUME_PR: ${{ needs.opencode.outputs.resume_pr }}
           NUMBER: ${{ needs.opencode.outputs.number }}
           COMMENT_AUTHOR: ${{ needs.opencode.outputs.comment_author }}
           COMMENT_URL: ${{ needs.opencode.outputs.comment_url }}
@@ -813,7 +841,18 @@ jobs:
         run: |
           set -euo pipefail
           result="${RUNNER_TEMP}/opencode-result"
-          if [ ! -s "${result}/changes.patch" ]; then
+          resume_pr="${RESUME_PR:-false}"
+          if [ "${resume_pr}" = "true" ]; then
+            if [ ! -s "${result}/resume.txt" ] || [ ! -s "${result}/subject.txt" ]; then
+              echo "::error::The resume result artifact is missing resume metadata."
+              exit 1
+            fi
+            resume_sha="$(cat "${result}/resume.txt")"
+            if [ "${resume_sha}" != "${HEAD_BEFORE}" ]; then
+              echo "::error::The resume commit ${resume_sha} does not match ${HEAD_BEFORE}."
+              exit 1
+            fi
+          elif [ ! -s "${result}/changes.patch" ]; then
             echo "::error::The agent result artifact has no changes to publish."
             exit 1
           fi
@@ -855,46 +894,72 @@ jobs:
           git config user.name "${owner_name}"
           git config user.email "${owner_email}"
 
-          # Build the branch on the exact base the agent worked from, then apply
-          # the diff as data. `git apply` does not run hooks or clean/smudge
-          # filters, and the commit stages nothing new, so no agent-configured
-          # filter can execute here.
-          git fetch --no-tags --depth=1 origin "${HEAD_BEFORE}"
-          git checkout -B "${HEAD_REF}" "${HEAD_BEFORE}"
-          git -c core.hooksPath=/nonexistent apply --index "${result}/changes.patch"
-
-          subject="$(cat "${result}/subject.txt")"
-          if [ -z "${subject}" ]; then
-            subject="chore: apply opencode request"
-          fi
-          body="$(printf 'Requested by @%s in %s. Run: %s\n\nAgent: opencode (%s)' "${COMMENT_AUTHOR}" "${COMMENT_URL}" "${RUN_URL}" "${AGENT_MODEL:-agent}")"
-          coauthor="Co-authored-by: opencode-agent[bot] <219766164+opencode-agent[bot]@users.noreply.github.com>"
-          git -c core.hooksPath=/nonexistent commit --no-verify \
-            -m "${subject}" -m "${body}" --trailer "${coauthor}"
-
-          token="${PUSH_TOKEN:-${GH_TOKEN}}"
-          # `actions/checkout` persists its token through an `includeIf` file, so
-          # a plain `--local` write leaves that header in place and git sends two
-          # Authorization headers. An empty value resets the accumulated list, so
-          # clear it and then add only the token used for this push.
-          git config --local --replace-all http.https://github.com/.extraheader ""
-          git config --local --add http.https://github.com/.extraheader \
-            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "${token}" | base64 -w0)"
-          push_err="${RUNNER_TEMP}/push.err"
-          if ! git -c core.hooksPath=/nonexistent push origin "HEAD:${HEAD_REF}" 2>"${push_err}"; then
-            cat "${push_err}" >&2
-            # `GITHUB_TOKEN` can never write workflow files (there is no
-            # `workflows:` key in a workflow's permissions), and a PAT needs the
-            # `workflow` scope / Workflows permission. Match both wordings so a
-            # classic PAT or an OAuth token also gets the guidance.
-            if grep -qE "without .workflows?. (permission|scope)" "${push_err}"; then
-              echo "blocked_workflows=true" >> "$GITHUB_OUTPUT"
-              echo "::error::The push token cannot update .github/workflows/**. Set OPENCODE_BOT_TOKEN (or RELEASE_TOKEN) to a PAT with Contents and Workflows read/write (classic PAT: repo + workflow), then comment /oc again."
+          sha=""
+          if [ "${resume_pr}" = "true" ]; then
+            # Existing issue branch with no new patch: finish the PR handoff
+            # without generating another change, but only if the retained
+            # branch still points at the commit the agent just inspected.
+            lookup_token="${PUSH_TOKEN:-${GH_TOKEN}}"
+            remote_tip="$(GH_TOKEN="${lookup_token}" gh api "repos/${GITHUB_REPOSITORY}/git/ref/heads/${HEAD_REF}" \
+              --jq '.object.sha // empty' 2>/dev/null || true)"
+            if [ "${remote_tip}" != "${HEAD_BEFORE}" ]; then
+              echo "::error::Branch ${HEAD_REF} is at ${remote_tip:-<missing>}, not the expected ${HEAD_BEFORE}; refusing to open a pull request for an unexpected commit."
+              exit 1
             fi
-            exit 1
+            sha="${HEAD_BEFORE}"
+            echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+            subject="$(cat "${result}/subject.txt" 2>/dev/null || true)"
+            if [ -z "${subject}" ]; then
+              subject="chore: apply opencode request"
+            fi
+            body="$(printf 'Requested by @%s in %s. Run: %s\n\nAgent: opencode (%s)' "${COMMENT_AUTHOR}" "${COMMENT_URL}" "${RUN_URL}" "${AGENT_MODEL:-agent}")"
+          else
+            # Build the branch on the exact base the agent worked from, then apply
+            # the diff as data. `git apply` does not run hooks or clean/smudge
+            # filters, and the commit stages nothing new, so no agent-configured
+            # filter can execute here.
+            git fetch --no-tags --depth=1 origin "${HEAD_BEFORE}"
+            git checkout -B "${HEAD_REF}" "${HEAD_BEFORE}"
+            git -c core.hooksPath=/nonexistent apply --index "${result}/changes.patch"
+
+            subject="$(cat "${result}/subject.txt")"
+            if [ -z "${subject}" ]; then
+              subject="chore: apply opencode request"
+            fi
+            body="$(printf 'Requested by @%s in %s. Run: %s\n\nAgent: opencode (%s)' "${COMMENT_AUTHOR}" "${COMMENT_URL}" "${RUN_URL}" "${AGENT_MODEL:-agent}")"
+            coauthor="Co-authored-by: opencode-agent[bot] <219766164+opencode-agent[bot]@users.noreply.github.com>"
+            git -c core.hooksPath=/nonexistent commit --no-verify \
+              -m "${subject}" -m "${body}" --trailer "${coauthor}"
+
+            token="${PUSH_TOKEN:-${GH_TOKEN}}"
+            # `actions/checkout` persists its token through an `includeIf` file, so
+            # a plain `--local` write leaves that header in place and git sends two
+            # Authorization headers. An empty value resets the accumulated list, so
+            # clear it and then add only the token used for this push.
+            git config --local --replace-all http.https://github.com/.extraheader ""
+            git config --local --add http.https://github.com/.extraheader \
+              "AUTHORIZATION: basic $(printf 'x-access-token:%s' "${token}" | base64 -w0)"
+            push_err="${RUNNER_TEMP}/push.err"
+            # Lease against the branch tip the agent started from: a concurrent
+            # advance or rewind by another writer makes the push reject instead
+            # of overwriting or restoring commits this run did not inspect.
+            if ! git -c core.hooksPath=/nonexistent push \
+                --force-with-lease="refs/heads/${HEAD_REF}:${HEAD_BEFORE}" \
+                origin "HEAD:refs/heads/${HEAD_REF}" 2>"${push_err}"; then
+              cat "${push_err}" >&2
+              # `GITHUB_TOKEN` can never write workflow files (there is no
+              # `workflows:` key in a workflow's permissions), and a PAT needs the
+              # `workflow` scope / Workflows permission. Match both wordings so a
+              # classic PAT or an OAuth token also gets the guidance.
+              if grep -qE "without .workflows?. (permission|scope)" "${push_err}"; then
+                echo "blocked_workflows=true" >> "$GITHUB_OUTPUT"
+                echo "::error::The push token cannot update .github/workflows/**. Set OPENCODE_BOT_TOKEN (or RELEASE_TOKEN) to a PAT with Contents and Workflows read/write (classic PAT: repo + workflow), then comment /oc again."
+              fi
+              exit 1
+            fi
+            sha="$(git rev-parse HEAD)"
+            echo "sha=${sha}" >> "$GITHUB_OUTPUT"
           fi
-          sha="$(git rev-parse HEAD)"
-          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
           if [ "${IS_PR}" = "false" ]; then
             title="${subject}"
             pr_body="$(printf 'Closes #%s\n\n%s' "${NUMBER}" "${body}")"
@@ -1131,7 +1196,7 @@ jobs:
     needs: [triage, opencode, publish]
     if: >-
       always() &&
-      needs.opencode.outputs.has_changes == 'true' &&
+      (needs.opencode.outputs.has_changes == 'true' || needs.opencode.outputs.resume_pr == 'true') &&
       needs.publish.result != 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 5
