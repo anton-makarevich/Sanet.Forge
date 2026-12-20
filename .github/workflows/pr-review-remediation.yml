@@ -220,6 +220,10 @@ jobs:
             exit 1
           fi
 
+          # Validate only the structure here. Review display string length
+          # limits are enforced (and clipped) by the PR Review workflow; a
+          # review artifact with over-long display strings must stay
+          # remediable instead of failing triage.
           if [ "$(wc -c < "${result}")" -gt 100000 ] || ! jq -e -s '
                 length == 1 and (.[0] |
                   type == "object" and .schema_version == 1

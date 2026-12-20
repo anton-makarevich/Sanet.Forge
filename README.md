@@ -123,6 +123,10 @@ repo-local pieces they operate on:
   - `test-coverage-writer.md`
 - The vendored review checklist under `.opencode/skills/code-review/` and the
   `skills/generate-unit-tests` skill installed into `.agents/skills/`.
+- The shared review-result tooling under `tools/review-result/` (`clip.jq`,
+  the per-review limits/validators, and `test-clip.sh`), copied from this
+  repository so the report job can clip and validate reviewer results from the
+  trusted base revision.
 - A solution file and .NET projects matching the inputs passed by the caller
   (`solution_file` and the optional platform project paths for remediation).
 
@@ -149,6 +153,12 @@ Workflow files are plain YAML and can be checked locally:
 
 ```bash
 python -c "import yaml,glob; [yaml.safe_load(open(f, encoding='utf-8')) for f in glob.glob('.github/workflows/*.yml')]"
+```
+
+The shared clipping and validation logic has its own regression check:
+
+```bash
+bash tools/review-result/test-clip.sh
 ```
 
 ## License
