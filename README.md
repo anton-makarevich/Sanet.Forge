@@ -20,6 +20,21 @@ per project.
 | `.github/workflows/coverage-comment.yml` | Cocodif diff-coverage sticky comment and coverage-agent trigger |
 | `.github/workflows/test-coverage-agent.yml` | Reusable test coverage agent that adds meaningful xUnit tests for uncovered diff lines |
 
+## Self-trigger workflows
+
+Sanet.Forge uses its own shared workflows for this repository through thin
+wrapper workflows that own triggers, concurrency, permissions, and
+repository-specific inputs:
+
+| Workflow | Trigger |
+| --- | --- |
+| `.github/workflows/opencode-trigger.yml` | Owner `/oc` implementation agent on issues and pull requests |
+| `.github/workflows/pr-review-trigger.yml` | Automatic and `/code-review` PR review |
+| `.github/workflows/pr-review-fork-notice-trigger.yml` | Sticky fork PR review notice |
+
+Coverage and remediation are intentionally not self-triggered: this repository
+has no unit tests or .NET solution/analyzer gate for them to operate on.
+
 ## Calling a workflow
 
 The consuming repository owns the event trigger and passes permissions,
@@ -112,9 +127,9 @@ Policy, job execution, and workflow logic live here.
 Shared dependencies and commands live in this repository's `mise.toml`:
 
 - Tools: `gh`, `jq`, `uv`.
-- Tasks: `install-opencode`, `install-serena`, `update-serena`,
-  `install-cocodif`, `review-result-clip`, `review-result-validate`,
-  `test-review-result`, and `validate-workflows`.
+- Tasks: `install-opencode`, `install-skills`, `install-serena`,
+  `update-serena`, `install-cocodif`, `review-result-clip`,
+  `review-result-validate`, `test-review-result`, and `validate-workflows`.
 
 Reusable workflows check out Sanet.Forge at the pinned workflow revision using
 `job.workflow_repository` / `job.workflow_sha` and invoke these tasks from that
@@ -130,7 +145,9 @@ repo-local pieces they operate on:
 - `mise.toml` repo-local tasks: `install-skills` (agent workflows) and
   `analyzer-gate` (remediation validation). Shared tasks such as
   `install-opencode`, `install-serena`, and `install-cocodif` come from
-  Sanet.Forge's `mise.toml`.
+  Sanet.Forge's `mise.toml`. This repository provides its own `install-skills`
+  task for the self-triggered agent workflows; `analyzer-gate` is not needed
+  because remediation is not self-triggered here.
 - `AGENTS.md` and repository-local `AGENTS.md`/`Directory.Build.props`
   conventions, plus the headings passed via `agents_md_headings` and
   `readme_headings`.
