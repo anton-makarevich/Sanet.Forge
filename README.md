@@ -19,6 +19,7 @@ per project.
 | `.github/workflows/pr-review-remediation-trigger.yml` | Opt-in `/remediate-review` command resolver that validates a review result and invokes remediation |
 | `.github/workflows/coverage-comment.yml` | Cocodif diff-coverage sticky comment and coverage-agent trigger |
 | `.github/workflows/test-coverage-agent.yml` | Reusable test coverage agent that adds meaningful xUnit tests for uncovered diff lines |
+| `.github/workflows/pr-version-check.yml` | Reusable version gate that fails when a PR does not bump the declared version |
 
 ## Self-trigger workflows
 
@@ -32,8 +33,9 @@ repository-specific inputs:
 | `.github/workflows/pr-review-trigger.yml` | Automatic and `/code-review` PR review |
 | `.github/workflows/pr-review-fork-notice-trigger.yml` | Sticky fork PR review notice |
 
-Coverage and remediation are intentionally not self-triggered: this repository
-has no unit tests or .NET solution/analyzer gate for them to operate on.
+Coverage, remediation, and the version check are intentionally not self-triggered:
+this repository has no unit tests, .NET solution/analyzer gate, or
+`Directory.Build.props` for them to operate on.
 
 ## Calling a workflow
 
@@ -100,6 +102,17 @@ Policy, job execution, and workflow logic live here.
   `findings_count`, `has_findings`, `post_comment` (report job)
 - `pr-review-fork-notice.yml` takes no inputs or secrets.
 
+### `pr-version-check.yml`
+
+- Inputs: `version_file` (default `Directory.Build.props`) and
+  `version_property` (default `VersionPrefix`)
+- Secrets: none. Callers keep the `pull_request` trigger, branch/path filters,
+  and read-only `contents` permission.
+- On `pull_request` events the comparison uses the event's immutable base
+  commit (`github.event.pull_request.base.sha`); non-PR callers fall back to
+  `origin/${base_ref || 'main'}`. The property is parsed as XML, and later
+  declarations override earlier ones.
+
 ### `pr-review-remediation-trigger.yml` / `pr-review-remediation.yml`
 
 - Inputs: `solution_file` (required); `android_project`, `browser_project`,
@@ -159,6 +172,8 @@ repo-local pieces they operate on:
   `skills/generate-unit-tests` skill installed into `.agents/skills/`.
 - A solution file and .NET projects matching the inputs passed by the caller
   (`solution_file` and the optional platform project paths for remediation).
+- A version props file and property matching `pr-version-check.yml` inputs
+  (default: `Directory.Build.props` / `VersionPrefix`).
 
 The agent definitions, skills, and repository instructions remain repo-local:
 their content differs between projects even though the workflow mechanics are
