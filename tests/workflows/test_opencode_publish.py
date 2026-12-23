@@ -92,7 +92,9 @@ class PublishScriptTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
         if shutil.which("yq") is None:
-            raise unittest.SkipTest("yq is required to extract the workflow scripts")
+            raise RuntimeError(
+                "yq is required to extract the workflow scripts; run `mise install`"
+            )
         cls.publish_script = yq('.jobs.publish.steps[] | select(.id == "publish") | .run')
         cls.report_script = yq('.jobs.publish.steps[] | select(.name == "Report the result") | .run')
 
