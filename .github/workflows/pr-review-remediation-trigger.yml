@@ -22,6 +22,7 @@ on:
         type: string
         default: ''
       browser_project:
+        description: Browser project path(s); separate multiple paths with newlines
         required: false
         type: string
         default: ''
@@ -29,6 +30,11 @@ on:
         required: false
         type: string
         default: ''
+      enable_avalonia_docs:
+        description: Include the avalonia-docs remote MCP server in the generated OpenCode config
+        required: false
+        type: boolean
+        default: false
       skills_hint:
         required: false
         type: string
@@ -348,6 +354,7 @@ jobs:
       android_project: ${{ inputs.android_project }}
       browser_project: ${{ inputs.browser_project }}
       ios_project: ${{ inputs.ios_project }}
+      enable_avalonia_docs: ${{ inputs.enable_avalonia_docs }}
       skills_hint: ${{ inputs.skills_hint }}
       primary_model: ${{ inputs.primary_model }}
       fallback_model: ${{ inputs.fallback_model }}

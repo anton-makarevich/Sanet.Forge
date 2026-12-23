@@ -68,6 +68,7 @@ on:
         type: string
         default: ''
       browser_project:
+        description: Browser project path(s); separate multiple paths with newlines
         required: false
         type: string
         default: ''
@@ -75,6 +76,11 @@ on:
         required: false
         type: string
         default: ''
+      enable_avalonia_docs:
+        description: Include the avalonia-docs remote MCP server in the generated OpenCode config
+        required: false
+        type: boolean
+        default: false
       skills_hint:
         required: false
         type: string
@@ -442,25 +448,40 @@ jobs:
           echo "head_before=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Configure Serena and docs for OpenCode
+        env:
+          ENABLE_AVALONIA_DOCS: ${{ inputs.enable_avalonia_docs }}
         run: |
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           config_dir="${RUNNER_TEMP}/opencode-config"
           mkdir -p "${config_dir}"
-          cat > "${config_dir}/opencode.json" << 'EOF'
-          {
-            "$schema": "https://opencode.ai/config.json",
-            "mcp": {
-              "servers": {
-                "serena": {
+          python3 -I - "${ENABLE_AVALONIA_DOCS}" > "${config_dir}/opencode.json" << 'PY'
+          import json
+          import sys
+
+          servers = {
+              "serena": {
                   "type": "local",
                   "command": ["serena", "start-mcp-server", "--context=ide", "--project", "."],
-                  "codemode": false,
-                  "disabled": false
-                }
+                  "codemode": False,
+                  "disabled": False,
               }
-            }
           }
-          EOF
+          if sys.argv[1].lower() == "true":
+              servers["avalonia-docs"] = {
+                  "type": "remote",
+                  "url": "https://docs-mcp.avaloniaui.net/mcp",
+                  "disabled": False,
+              }
+          json.dump(
+              {
+                  "$schema": "https://opencode.ai/config.json",
+                  "mcp": {"servers": servers},
+              },
+              sys.stdout,
+              indent=2,
+          )
+          sys.stdout.write("\n")
+          PY
           cp "${config_dir}/opencode.json" "${RUNNER_TEMP}/opencode.json"
           cp "${config_dir}/opencode.json" opencode.json
           if git ls-files --error-unmatch -- opencode.json >/dev/null 2>&1; then
@@ -948,10 +969,22 @@ jobs:
             dotnet build "${ANDROID_PROJECT}" --nologo
             echo "::endgroup::"
           fi
-          if touches_project "${BROWSER_PROJECT:-}"; then
-            echo "::group::dotnet build Browser head"
+          touches_browser=false
+          while IFS= read -r browser_line; do
+            browser_line="${browser_line%$'\r'}"
+            [ -n "${browser_line}" ] || continue
+            if touches_project "${browser_line}"; then
+              touches_browser=true
+            fi
+          done <<< "${BROWSER_PROJECT:-}"
+          if [ "${touches_browser}" = "true" ]; then
+            echo "::group::dotnet build Browser heads"
             dotnet workload install wasm-tools
-            dotnet build "${BROWSER_PROJECT}" --nologo
+            while IFS= read -r browser_line; do
+              browser_line="${browser_line%$'\r'}"
+              [ -n "${browser_line}" ] || continue
+              dotnet build "${browser_line}" --nologo
+            done <<< "${BROWSER_PROJECT}"
             echo "::endgroup::"
           fi
 
