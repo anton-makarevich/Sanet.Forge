@@ -1,4 +1,4 @@
-name: Review Result Regression
+name: Shared Workflow Regression
 
 permissions:
   contents: read
@@ -6,17 +6,21 @@ permissions:
 on:
   pull_request:
     paths:
+      - '.github/workflows/opencode.yml'
       - '.github/workflows/pr-review.yml'
       - '.github/workflows/review-result.yml'
       - 'mise.toml'
+      - 'tests/workflows/**'
       - 'tools/review-result/**'
   push:
     branches:
       - main
     paths:
+      - '.github/workflows/opencode.yml'
       - '.github/workflows/pr-review.yml'
       - '.github/workflows/review-result.yml'
       - 'mise.toml'
+      - 'tests/workflows/**'
       - 'tools/review-result/**'
   workflow_dispatch:
 
@@ -35,3 +39,18 @@ jobs:
 
       - name: Verify over-long result fields are clipped, not rejected
         run: mise run test-review-result
+
+  opencode-publish-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
+      - name: Verify opencode publish/report scripts
+        run: mise run test-opencode-publish

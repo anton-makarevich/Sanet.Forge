@@ -2,6 +2,7 @@
 "gh" = "2.108.0"
 "jq" = "1.8.2"
 "uv" = "0.12.0"
+"yq" = "4.55.1"
 
 # Shared tooling entrypoint for the reusable workflows in this repository.
 # These tasks are single-source definitions used by Sanet.Forge pipelines and
@@ -193,6 +194,15 @@ problems="$(jq -r -f "${root}/tools/review-result/bt-rules-review-validate.jq" "
 [ -z "${problems}" ] || fail "bt-rules result still invalid after clipping: ${problems}"
 
 echo "PASS: over-long review result strings are clipped and the reviews stay valid"
+'''
+
+[tasks.test-opencode-publish]
+shell = "bash -c"
+description = "Runs the opencode publish/report workflow regression suite"
+run = '''
+set -eu
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+python3 "${root}/tests/workflows/test_opencode_publish.py"
 '''
 
 [tasks.validate-workflows]

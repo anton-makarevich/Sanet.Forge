@@ -58,4 +58,5 @@ regression CI.
 
 - Validate workflow YAML: `mise run validate-workflows`
 - Run shared review-result regression tests: `mise run test-review-result`
+- Run OpenCode publish/report regression tests: `mise run test-opencode-publish`
 - Install pinned shared tools: `mise install`

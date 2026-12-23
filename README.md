@@ -116,13 +116,18 @@ Policy, job execution, and workflow logic live here.
 ### `pr-review-remediation-trigger.yml` / `pr-review-remediation.yml`
 
 - Inputs: `solution_file` (required); `android_project`, `browser_project`,
-  `ios_project`, `skills_hint` (optional); `primary_model`,
-  `fallback_model` (optional defaults)
+  `ios_project`, `skills_hint` (optional); `enable_avalonia_docs` (boolean,
+  default `false`); `primary_model`, `fallback_model` (optional defaults).
+  `browser_project` accepts one or more newline-separated browser project
+  paths: a single path keeps working unchanged, and when any configured path is
+  touched validation builds every configured browser project.
 - Secrets: `OPENCODE_API_KEY` (required); `OPENCODE_BOT_TOKEN`,
   `RELEASE_TOKEN` (optional PATs)
 - The remediation workflow additionally accepts `pr_number`, `head_sha`,
   `review_run_id`, `review_artifact`, and `automatic`, which the trigger
   resolves and forwards.
+- `enable_avalonia_docs: true` adds the `avalonia-docs` remote MCP server to
+  the generated remediation `opencode.json`, mirroring `opencode.yml`.
 
 ### `coverage-comment.yml`
 
@@ -139,10 +144,11 @@ Policy, job execution, and workflow logic live here.
 
 Shared dependencies and commands live in this repository's `mise.toml`:
 
-- Tools: `gh`, `jq`, `uv`.
+- Tools: `gh`, `jq`, `uv`, `yq`.
 - Tasks: `install-opencode`, `install-skills`, `install-serena`,
   `update-serena`, `install-cocodif`, `review-result-clip`,
-  `review-result-validate`, `test-review-result`, and `validate-workflows`.
+  `review-result-validate`, `test-review-result`, `test-opencode-publish`, and
+  `validate-workflows`.
 
 Reusable workflows check out Sanet.Forge at the pinned workflow revision using
 `job.workflow_repository` / `job.workflow_sha` and invoke these tasks from that
@@ -163,7 +169,10 @@ repo-local pieces they operate on:
   because remediation is not self-triggered here.
 - `AGENTS.md` and repository-local `AGENTS.md`/`Directory.Build.props`
   conventions, plus the headings passed via `agents_md_headings` and
-  `readme_headings`.
+  `readme_headings`. `test-coverage-agent.yml` also requires a trusted
+  `tests/AGENTS.md` in the consuming repository's default branch; it is copied
+  into the agent's trusted configuration directory with `AGENTS.md` and fails
+  closed when missing.
 - OpenCode definitions under `.opencode/agents/`:
   - `pr-reviewer.md`
   - `pr-review-remediation.md`
@@ -201,11 +210,17 @@ Workflow files are plain YAML and can be checked locally:
 mise run validate-workflows
 ```
 
-The shared clipping and validation logic has its own regression check:
+The shared clipping and validation and OpenCode publish/report logic have
+their own regression checks:
 
 ```bash
 mise run test-review-result
+mise run test-opencode-publish
 ```
+
+The OpenCode publish regression test extracts the `publish` and
+`Report the result` shell blocks from `.github/workflows/opencode.yml` with
+`yq` and runs them against local `git`, `gh`, and `sleep` stubs.
 
 ## License
 
