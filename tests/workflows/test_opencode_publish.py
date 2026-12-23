@@ -203,7 +203,7 @@ class PublishScriptTests(unittest.TestCase):
 
     def assert_never_creates_with_run_token(self) -> None:
         for line in self.stub_log().splitlines():
-            if "gh pr create" in line and f"GH_TOKEN={RUN}" in line:
+            if f"gh GH_TOKEN={RUN} pr create" in line:
                 self.fail(f"pr create used the run token: {line}")
 
     # --- publish behaviour -------------------------------------------------

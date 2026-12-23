@@ -454,7 +454,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           config_dir="${RUNNER_TEMP}/opencode-config"
           mkdir -p "${config_dir}"
-          python3 - "${ENABLE_AVALONIA_DOCS}" > "${config_dir}/opencode.json" << 'PY'
+          python3 -I - "${ENABLE_AVALONIA_DOCS}" > "${config_dir}/opencode.json" << 'PY'
           import json
           import sys
 
