@@ -101,6 +101,15 @@ Policy, job execution, and workflow logic live here.
 - Outputs: `pr_number`, `head_sha`, `base_sha` (review job) and
   `findings_count`, `has_findings`, `post_comment` (report job)
 - `pr-review-fork-notice.yml` takes no inputs or secrets.
+- The review job retries transient provider errors once, ships a shared result
+  normalizer for known safe shape drift (for example `residual_risks` objects),
+  and runs one schema-repair request on the same model when a parseable result
+  still fails validation. The pinned base-revision
+  `.opencode/skills/code-review/references/result-schema.md` is the shared
+  schema guidance used by both the reviewer agent and prompt. Schema-invalid
+  output is preserved as `.pr-review/result.invalid.json` in the `pr-review`
+  artifact, and a concise failure reason is propagated to the report job, PR
+  review, and check summary.
 
 ### `pr-version-check.yml`
 
@@ -147,8 +156,8 @@ Shared dependencies and commands live in this repository's `mise.toml`:
 - Tools: `gh`, `jq`, `uv`, `yq`.
 - Tasks: `install-opencode`, `install-skills`, `install-serena`,
   `update-serena`, `install-cocodif`, `review-result-clip`,
-  `review-result-validate`, `test-review-result`, `test-opencode-publish`, and
-  `validate-workflows`.
+  `review-result-validate`, `test-review-result`, `test-pr-review`,
+  `test-opencode-publish`, and `validate-workflows`.
 
 Reusable workflows check out Sanet.Forge at the pinned workflow revision using
 `job.workflow_repository` / `job.workflow_sha` and invoke these tasks from that
@@ -177,7 +186,9 @@ repo-local pieces they operate on:
   - `pr-reviewer.md`
   - `pr-review-remediation.md`
   - `test-coverage-writer.md`
-- The vendored review checklist under `.opencode/skills/code-review/` and the
+- The vendored review checklist under `.opencode/skills/code-review/`,
+  including the canonical result schema at
+  `.opencode/skills/code-review/references/result-schema.md`, and the
   `skills/generate-unit-tests` skill installed into `.agents/skills/`.
 - A solution file and .NET projects matching the inputs passed by the caller
   (`solution_file` and the optional platform project paths for remediation).
@@ -215,6 +226,7 @@ their own regression checks:
 
 ```bash
 mise run test-review-result
+mise run test-pr-review
 mise run test-opencode-publish
 ```
 

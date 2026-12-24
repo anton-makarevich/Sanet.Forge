@@ -193,7 +193,50 @@ clipped="$(clip_result "${root}/tools/review-result/bt-rules-review-limits.json"
 problems="$(jq -r -f "${root}/tools/review-result/bt-rules-review-validate.jq" "${bt_result}")"
 [ -z "${problems}" ] || fail "bt-rules result still invalid after clipping: ${problems}"
 
+# Residual risks must be plain strings. The strict validator rejects objects,
+# while the normalizer only coerces known benign {file, risk/description/message}
+# object drift and leaves unknown shapes for the validator to reject.
+pr_objects="${workdir}/pr-objects.json"
+jq '.residual_risks = [
+      {"file": "src/Foo.cs", "risk": "risk one"},
+      {"description": "risk two"},
+      {"message": "risk three", "file": "src/Bar.cs"}
+    ]' "${pr_result}" > "${pr_objects}"
+problems="$(jq -r -f "${root}/tools/review-result/pr-review-validate.jq" "${pr_objects}")"
+[ "${problems}" = "residual_risks[0], residual_risks[1], residual_risks[2]" ] \
+  || fail "expected residual_risks object entries to fail validation, got '${problems}'"
+normalized="$(jq -c -f "${root}/tools/review-result/pr-review-normalize.jq" "${pr_objects}")" \
+  || fail "residual_risks normalizer failed"
+printf '%s\n' "${normalized}" > "${pr_objects}.normalized"
+[ "$(jq -r '.residual_risks[0]' "${pr_objects}.normalized")" = "src/Foo.cs: risk one" ] \
+  || fail "expected normalizer to prefix the file for a residual risk object"
+[ "$(jq -r '.residual_risks[1]' "${pr_objects}.normalized")" = "risk two" ] \
+  || fail "expected normalizer to coerce a description-only residual risk object"
+[ "$(jq -r '.residual_risks[2]' "${pr_objects}.normalized")" = "src/Bar.cs: risk three" ] \
+  || fail "expected normalizer to coerce a message residual risk object"
+problems="$(jq -r -f "${root}/tools/review-result/pr-review-validate.jq" "${pr_objects}.normalized")"
+[ -z "${problems}" ] || fail "normalized residual risks still failed validation: ${problems}"
+
+pr_unknown="${workdir}/pr-unknown.json"
+jq '.residual_risks = [{"file": "src/Foo.cs"}]' "${pr_result}" > "${pr_unknown}"
+normalized="$(jq -c -f "${root}/tools/review-result/pr-review-normalize.jq" "${pr_unknown}")" \
+  || fail "residual_risks normalizer failed on unknown shape"
+printf '%s\n' "${normalized}" > "${pr_unknown}.normalized"
+problems="$(jq -r -f "${root}/tools/review-result/pr-review-validate.jq" "${pr_unknown}.normalized")"
+[ "${problems}" = "residual_risks[0]" ] \
+  || fail "expected unknown residual_risks object shape to stay invalid, got '${problems}'"
+
 echo "PASS: over-long review result strings are clipped and the reviews stay valid"
+echo "PASS: residual_risks objects are rejected by validation and only known drift is normalized"
+'''
+
+[tasks.test-pr-review]
+shell = "bash -c"
+description = "Runs the PR review repair/retry workflow regression suite"
+run = '''
+set -eu
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+python3 "${root}/tests/workflows/test_pr_review.py"
 '''
 
 [tasks.test-opencode-publish]
