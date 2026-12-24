@@ -104,12 +104,13 @@ Policy, job execution, and workflow logic live here.
 - The review job retries transient provider errors once, ships a shared result
   normalizer for known safe shape drift (for example `residual_risks` objects),
   and runs one schema-repair request on the same model when a parseable result
-  still fails validation. The pinned base-revision
-  `.opencode/skills/code-review/references/result-schema.md` is the shared
-  schema guidance used by both the reviewer agent and prompt. Schema-invalid
-  output is preserved as `.pr-review/result.invalid.json` in the `pr-review`
-  artifact, and a concise failure reason is propagated to the report job, PR
-  review, and check summary.
+  still fails validation. A repair is rejected if it removes or downgrades an
+  existing finding. The canonical result schema is staged from the pinned
+  Sanet.Forge workflow revision, so consumers do not need to add it to their
+  base branch before updating their workflow pin. Schema-invalid output is
+  preserved as `.pr-review/result.invalid.json` in the `pr-review` artifact, and
+  a concise failure reason (including pre-agent reviewer verification failures)
+  is propagated to the report job, PR review, and check summary.
 
 ### `pr-version-check.yml`
 
@@ -186,10 +187,14 @@ repo-local pieces they operate on:
   - `pr-reviewer.md`
   - `pr-review-remediation.md`
   - `test-coverage-writer.md`
-- The vendored review checklist under `.opencode/skills/code-review/`,
-  including the canonical result schema at
-  `.opencode/skills/code-review/references/result-schema.md`, and the
-  `skills/generate-unit-tests` skill installed into `.agents/skills/`.
+- The vendored review checklist under `.opencode/skills/code-review/` and the
+  `skills/generate-unit-tests` skill installed into `.agents/skills/`. The
+  canonical PR result schema at
+  `.opencode/skills/code-review/references/result-schema.md` is staged from the
+  pinned Sanet.Forge workflow revision for every review run, so existing
+  consumers do not need to add it to their base branch before updating their
+  workflow pin; vendoring the same file in `.opencode/` keeps the repo-local
+  reviewer instructions self-contained.
 - A solution file and .NET projects matching the inputs passed by the caller
   (`solution_file` and the optional platform project paths for remediation).
 - A version props file and property matching `pr-version-check.yml` inputs

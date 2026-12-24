@@ -74,7 +74,7 @@ def valid_result() -> dict:
     }
 
 
-def schema_invalid_result() -> dict:
+def schema_invalid_result(priority: str = "P1") -> dict:
     return {
         "schema_version": 1,
         "summary": "Missing recommendation.",
@@ -82,10 +82,29 @@ def schema_invalid_result() -> dict:
         "findings": [
             {
                 "file": "src/Foo.cs",
-                "priority": "P2",
+                "priority": priority,
                 "category": "correctness",
                 "problem": "Problem.",
                 "impact": "Impact.",
+            }
+        ],
+        "residual_risks": [],
+    }
+
+
+def repaired_result(priority: str = "P1") -> dict:
+    return {
+        "schema_version": 1,
+        "summary": "Missing recommendation.",
+        "changes": [],
+        "findings": [
+            {
+                "file": "src/Foo.cs",
+                "priority": priority,
+                "category": "correctness",
+                "problem": "Problem.",
+                "impact": "Impact.",
+                "recommendation": "Fix it.",
             }
         ],
         "residual_risks": [],
@@ -234,15 +253,19 @@ class PrReviewScriptTests(unittest.TestCase):
         repair_key = f"{FALLBACK.replace('/', '_')}-repair"
         self.configure(primary_key, [{"rc": 1, "out": "Free usage limit reached."}])
         self.configure(fallback_key, [{"result": schema_invalid_result()}])
-        self.configure(repair_key, [{"result": valid_result()}])
+        self.configure(repair_key, [{"result": repaired_result()}])
 
         run = self.run_script()
 
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(self.result(), valid_result())
+        self.assertEqual(self.result(), repaired_result())
+        result_text = (
+            self.workspace / ".pr-review" / "result.json"
+        ).read_text(encoding="utf-8")
+        self.assertEqual(len(result_text.splitlines()), 1)
         self.assertEqual(self.invalid_result(), schema_invalid_result())
         self.assertIn("Schema repair produced a valid fallback result", run.stdout)
-        self.assertNotIn("failure_reason=", self.outputs())
+        self.assertNotIn("failure_reason", self.outputs())
         log = self.stub_log()
         self.assertEqual(log.count(f"opencode model={PRIMARY} kind=initial"), 1)
         self.assertEqual(log.count(f"opencode model={FALLBACK} kind=initial"), 1)
@@ -258,17 +281,53 @@ class PrReviewScriptTests(unittest.TestCase):
         primary_key = f"{PRIMARY.replace('/', '_')}-initial"
         repair_key = f"{PRIMARY.replace('/', '_')}-repair"
         self.configure(primary_key, [{"result": schema_invalid_result()}])
-        self.configure(repair_key, [{"result": valid_result()}])
+        self.configure(repair_key, [{"result": repaired_result()}])
 
         run = self.run_script()
 
         self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
-        self.assertEqual(self.result(), valid_result())
+        self.assertEqual(self.result(), repaired_result())
         self.assertEqual(self.invalid_result(), schema_invalid_result())
         log = self.stub_log()
         self.assertEqual(log.count(f"opencode model={PRIMARY} kind=initial"), 1)
         self.assertEqual(log.count(f"opencode model={PRIMARY} kind=repair"), 1)
         self.assertNotIn(f"opencode model={FALLBACK}", log)
+
+    def test_repair_that_discards_findings_is_rejected(self) -> None:
+        primary_key = f"{PRIMARY.replace('/', '_')}-initial"
+        repair_key = f"{PRIMARY.replace('/', '_')}-repair"
+        fallback_key = f"{FALLBACK.replace('/', '_')}-initial"
+        self.configure(primary_key, [{"result": schema_invalid_result()}])
+        self.configure(repair_key, [{"result": valid_result()}])
+        self.configure(fallback_key, [{"result": valid_result()}])
+
+        run = self.run_script()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("removed or downgraded existing findings", run.stdout)
+        self.assertEqual(self.result(), valid_result())
+        self.assertEqual(self.invalid_result(), schema_invalid_result())
+        log = self.stub_log()
+        self.assertEqual(log.count(f"opencode model={PRIMARY} kind=repair"), 1)
+        self.assertEqual(log.count(f"opencode model={FALLBACK} kind=initial"), 1)
+
+    def test_repair_that_downgrades_findings_is_rejected(self) -> None:
+        primary_key = f"{PRIMARY.replace('/', '_')}-initial"
+        repair_key = f"{PRIMARY.replace('/', '_')}-repair"
+        fallback_key = f"{FALLBACK.replace('/', '_')}-initial"
+        self.configure(primary_key, [{"result": schema_invalid_result("P1")}])
+        self.configure(repair_key, [{"result": repaired_result("P2")}])
+        self.configure(fallback_key, [{"result": valid_result()}])
+
+        run = self.run_script()
+
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+        self.assertIn("removed or downgraded existing findings", run.stdout)
+        self.assertEqual(self.result(), valid_result())
+        self.assertEqual(self.invalid_result(), schema_invalid_result("P1"))
+        log = self.stub_log()
+        self.assertEqual(log.count(f"opencode model={PRIMARY} kind=repair"), 1)
+        self.assertEqual(log.count(f"opencode model={FALLBACK} kind=initial"), 1)
 
     def test_fallback_residual_risks_objects_are_normalized(self) -> None:
         primary_key = f"{PRIMARY.replace('/', '_')}-initial"
@@ -369,14 +428,16 @@ class PrReviewScriptTests(unittest.TestCase):
     def test_failure_reason_is_propagated_to_the_report_job(self) -> None:
         workflow_text = WORKFLOW.read_text(encoding="utf-8")
         self.assertIn(
-            "failure_reason: ${{ steps.agent_run.outputs.failure_reason }}",
+            "failure_reason: ${{ steps.agent_run.outputs.failure_reason || steps.verify_reviewer.outputs.failure_reason || steps.guard_secrets.outputs.failure_reason }}",
             workflow_text,
         )
         self.assertIn(
             "REVIEW_FAILURE_REASON: ${{ needs.review.outputs.failure_reason }}",
             workflow_text,
         )
-        self.assertIn('reason="${REVIEW_FAILURE_REASON}"', self.verdict_script)
+        self.assertGreaterEqual(
+            self.verdict_script.count('reason="${REVIEW_FAILURE_REASON}"'), 2
+        )
 
 
 if __name__ == "__main__":

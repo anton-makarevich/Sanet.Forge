@@ -70,7 +70,7 @@ fi
 clipped="$(printf '%s\n' "${output}" | jq -r '.plan | map("\(.label) (\(.length)>\(.max))") | join(", ")' 2>/dev/null || true)"
 [ -n "${clipped}" ] || exit 0
 echo "::warning::Clipped over-long result fields: ${clipped}"
-if printf '%s\n' "${output}" | jq -r '.result' > "${RESULT_FILE}.clipped" 2>/dev/null; then
+if printf '%s\n' "${output}" | jq -c '.result' > "${RESULT_FILE}.clipped" 2>/dev/null; then
   mv "${RESULT_FILE}.clipped" "${RESULT_FILE}"
 else
   rm -f "${RESULT_FILE}.clipped"
