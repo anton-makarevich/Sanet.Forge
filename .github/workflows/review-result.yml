@@ -9,6 +9,7 @@ on:
       - '.github/workflows/opencode.yml'
       - '.github/workflows/pr-review.yml'
       - '.github/workflows/review-result.yml'
+      - '.opencode/skills/code-review/references/result-schema.md'
       - 'mise.toml'
       - 'tests/workflows/**'
       - 'tools/review-result/**'
@@ -19,6 +20,7 @@ on:
       - '.github/workflows/opencode.yml'
       - '.github/workflows/pr-review.yml'
       - '.github/workflows/review-result.yml'
+      - '.opencode/skills/code-review/references/result-schema.md'
       - 'mise.toml'
       - 'tests/workflows/**'
       - 'tools/review-result/**'
@@ -54,3 +56,18 @@ jobs:
 
       - name: Verify opencode publish/report scripts
         run: mise run test-opencode-publish
+
+  pr-review-regression:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Setup mise
+        uses: jdx/mise-action@v5
+
+      - name: Verify PR review retry/repair workflow script
+        run: mise run test-pr-review

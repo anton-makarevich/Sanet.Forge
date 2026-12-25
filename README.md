@@ -101,6 +101,16 @@ Policy, job execution, and workflow logic live here.
 - Outputs: `pr_number`, `head_sha`, `base_sha` (review job) and
   `findings_count`, `has_findings`, `post_comment` (report job)
 - `pr-review-fork-notice.yml` takes no inputs or secrets.
+- The review job retries transient provider errors once, ships a shared result
+  normalizer for known safe shape drift (for example `residual_risks` objects),
+  and runs one schema-repair request on the same model when a parseable result
+  still fails validation. A repair is rejected if it removes or downgrades an
+  existing finding. The canonical result schema is staged from the pinned
+  Sanet.Forge workflow revision, so consumers do not need to add it to their
+  base branch before updating their workflow pin. Schema-invalid output is
+  preserved as `.pr-review/result.invalid.json` in the `pr-review` artifact, and
+  a concise failure reason (including pre-agent reviewer verification failures)
+  is propagated to the report job, PR review, and check summary.
 
 ### `pr-version-check.yml`
 
@@ -147,8 +157,8 @@ Shared dependencies and commands live in this repository's `mise.toml`:
 - Tools: `gh`, `jq`, `uv`, `yq`.
 - Tasks: `install-opencode`, `install-skills`, `install-serena`,
   `update-serena`, `install-cocodif`, `review-result-clip`,
-  `review-result-validate`, `test-review-result`, `test-opencode-publish`, and
-  `validate-workflows`.
+  `review-result-validate`, `test-review-result`, `test-pr-review`,
+  `test-opencode-publish`, and `validate-workflows`.
 
 Reusable workflows check out Sanet.Forge at the pinned workflow revision using
 `job.workflow_repository` / `job.workflow_sha` and invoke these tasks from that
@@ -178,7 +188,13 @@ repo-local pieces they operate on:
   - `pr-review-remediation.md`
   - `test-coverage-writer.md`
 - The vendored review checklist under `.opencode/skills/code-review/` and the
-  `skills/generate-unit-tests` skill installed into `.agents/skills/`.
+  `skills/generate-unit-tests` skill installed into `.agents/skills/`. The
+  canonical PR result schema at
+  `.opencode/skills/code-review/references/result-schema.md` is staged from the
+  pinned Sanet.Forge workflow revision for every review run, so existing
+  consumers do not need to add it to their base branch before updating their
+  workflow pin; vendoring the same file in `.opencode/` keeps the repo-local
+  reviewer instructions self-contained.
 - A solution file and .NET projects matching the inputs passed by the caller
   (`solution_file` and the optional platform project paths for remediation).
 - A version props file and property matching `pr-version-check.yml` inputs
@@ -215,6 +231,7 @@ their own regression checks:
 
 ```bash
 mise run test-review-result
+mise run test-pr-review
 mise run test-opencode-publish
 ```
 
