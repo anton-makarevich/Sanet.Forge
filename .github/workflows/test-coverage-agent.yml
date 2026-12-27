@@ -246,7 +246,7 @@ jobs:
           REUSE_MESSAGE=""
           find_reusable_candidate() {
             local prs_json candidates candidate_sha candidate_ref candidate_number updated_at
-            local commit_json commit_message parent_sha
+            local commit_json commit_message parent_sha coverage_base
             if ! prs_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls" --method GET \
                 -f state=open -f "base=${head_ref}" -f per_page=100 2>/dev/null)"; then
               echo "::warning::Could not inspect existing coverage agent candidates; continuing with a fresh agent run."
@@ -268,6 +268,10 @@ jobs:
               fi
               commit_message="$(jq -r '.commit.message // empty' <<<"${commit_json}")"
               if ! grep -qxF 'Agent: test-coverage-agent' <<<"${commit_message}"; then
+                continue
+              fi
+              coverage_base="$(awk 'index($0, "Coverage-Base: ") == 1 { print substr($0, 16); exit }' <<<"${commit_message}")"
+              if ! [[ "${coverage_base}" =~ ^[0-9a-f]{40}$ ]] || [ "${coverage_base}" != "${base_sha}" ]; then
                 continue
               fi
               parent_sha="$(jq -r '.parents[0].sha // empty' <<<"${commit_json}")"
@@ -1019,6 +1023,8 @@ jobs:
           VALIDATE_RESULT: ${{ needs.validate.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
           RUN_ID: ${{ github.run_id }}
+          AGENT_RESTART_PATHS: ${{ inputs.agent_restart_paths }}
+          INSTRUMENTED_SOURCE_REGEX: ${{ inputs.instrumented_source_regex }}
         run: |
           set -euo pipefail
           result="${RUNNER_TEMP}/test-coverage-result"
@@ -1314,7 +1320,30 @@ jobs:
 
           close_stale_pr() {
             local number="$1"
+            local tip_sha="${2:-}"
             if [ -z "${number}" ]; then
+              return 0
+            fi
+            if [ -z "${tip_sha}" ]; then
+              local pr_json
+              if ! pr_json="$(GH_TOKEN="${PUSH_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" 2>/dev/null)"; then
+                echo "::warning::Could not inspect stacked PR #${number} before closing it; leaving it open."
+                return 0
+              fi
+              tip_sha="$(jq -r '.head.sha // empty' <<<"${pr_json}")"
+            fi
+            if [ -z "${tip_sha}" ] || ! [[ "${tip_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::warning::Could not determine the branch tip of stacked PR #${number}; leaving it open."
+              return 0
+            fi
+            local commit_json commit_message
+            if ! commit_json="$(GH_TOKEN="${PUSH_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/commits/${tip_sha}" 2>/dev/null)"; then
+              echo "::warning::Could not inspect the branch tip ${tip_sha} of stacked PR #${number}; leaving it open."
+              return 0
+            fi
+            commit_message="$(jq -r '.commit.message // empty' <<<"${commit_json}")"
+            if ! grep -qxF 'Agent: test-coverage-agent' <<<"${commit_message}"; then
+              echo "::warning::Not closing stacked PR #${number}: branch tip ${tip_sha} is not a test-coverage-agent commit; maintainer changes are preserved."
               return 0
             fi
             if GH_TOKEN="${PUSH_TOKEN}" gh pr close "${number}" \
@@ -1336,11 +1365,11 @@ jobs:
             local current_branch="$1"
             local stale_json
             stale_json="$(find_stacked_pr_json "${current_branch}")"
-            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_json}")"
+            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_json}")"
             if [ "${RETARGETED}" = "true" ] \
                 && [ "${current_branch}" != "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}" ]; then
               stale_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
-              close_stale_pr "$(jq -r '.number // empty' <<<"${stale_json}")"
+              close_stale_pr "$(jq -r '.number // empty' <<<"${stale_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_json}")"
             fi
           }
 
@@ -1351,7 +1380,7 @@ jobs:
 
           if ! resolve_publish_target; then
             stale_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
-            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")"
+            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_pr_json}")"
             skip_publish "${SOURCE_SKIP_REASON}"
             exit 0
           fi
@@ -1386,8 +1415,8 @@ jobs:
           # The exact 'Agent: test-coverage-agent' trailer is used by triage for
           # loop prevention and by publication to recognize a previous
           # agent-published branch tip before replacing it.
-          body="$(printf 'Triggered by the Cocodif coverage report on the pull request: %s\nRun: %s\n\nAgent: test-coverage-agent' \
-            "${SOURCE_URL}" "${RUN_URL}")"
+          body="$(printf 'Triggered by the Cocodif coverage report on the pull request: %s\nRun: %s\n\nAgent: test-coverage-agent\nCoverage-Base: %s' \
+            "${SOURCE_URL}" "${RUN_URL}" "${BASE_SHA}")"
           coauthor="Co-authored-by: opencode-agent[bot] <219766164+opencode-agent[bot]@users.noreply.github.com>"
 
           # Build the commit without checking out the PR head working tree. The
@@ -1408,7 +1437,7 @@ jobs:
             rm -f "${apply_err}"
             if [ "${RETARGETED}" = "true" ]; then
               stale_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
-              close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")"
+              close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_pr_json}")"
               SOURCE_SKIP_REASON="Publishing was skipped because the preserved candidate patch does not apply cleanly to the new head ${TARGET_HEAD_SHA} after retargeting; a fresh coverage run is needed for the new head."
               skip_publish "${SOURCE_SKIP_REASON}"
               exit 0
@@ -1624,11 +1653,11 @@ jobs:
           fi
 
           if check_source_pr; then
-            close_stale_pr "${pr_number}"
+            close_stale_pr "${pr_number}" "${commit}"
             if [ "${RETARGETED}" = "true" ] \
                 && [ "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}" != "${agent_branch}" ]; then
               old_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
-              close_stale_pr "$(jq -r '.number // empty' <<<"${old_pr_json}")"
+              close_stale_pr "$(jq -r '.number // empty' <<<"${old_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${old_pr_json}")"
             fi
             skip_publish "${SOURCE_SKIP_REASON} The candidate commit was already pushed to ${agent_branch} (${commit})."
             exit 0
@@ -1637,7 +1666,7 @@ jobs:
           if [ "${RETARGETED}" = "true" ] \
               && [ "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}" != "${agent_branch}" ]; then
             old_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
-            close_stale_pr "$(jq -r '.number // empty' <<<"${old_pr_json}")"
+            close_stale_pr "$(jq -r '.number // empty' <<<"${old_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${old_pr_json}")"
           fi
 
           {

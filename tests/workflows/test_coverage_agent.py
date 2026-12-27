@@ -209,7 +209,8 @@ class TriageScriptTests(CoverageWorkflowTestBase):
             f"repos/owner/repo/commits/{CANDIDATE_SHA}",
             {
                 "commit": {
-                    "message": "test: add unit tests\n\nAgent: test-coverage-agent"
+                    "message": "test: add unit tests\n\nAgent: test-coverage-agent\n"
+                    f"Coverage-Base: {BASE_SHA}"
                 },
                 "parents": [{"sha": self.candidate_base}],
             },
@@ -322,7 +323,8 @@ class TriageScriptTests(CoverageWorkflowTestBase):
             f"repos/owner/repo/commits/{CANDIDATE_SHA}",
             {
                 "commit": {
-                    "message": "test: add unit tests\n\nAgent: test-coverage-agent"
+                    "message": "test: add unit tests\n\nAgent: test-coverage-agent\n"
+                    f"Coverage-Base: {BASE_SHA}"
                 },
                 "parents": [{"sha": NEW_HEAD_SHA}],
             },
@@ -331,6 +333,25 @@ class TriageScriptTests(CoverageWorkflowTestBase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs(self.output)["runnable"], "false")
         self.assertIn("already open", result.stdout)
+
+    def test_restarts_agent_when_candidate_report_base_is_missing_or_stale(self) -> None:
+        for message in (
+            "test: add unit tests\n\nAgent: test-coverage-agent",
+            "test: add unit tests\n\nAgent: test-coverage-agent\n"
+            f"Coverage-Base: {'f' * 40}",
+        ):
+            with self.subTest(message=message):
+                self.output.unlink(missing_ok=True)
+                self.set_fixture(
+                    f"repos/owner/repo/commits/{CANDIDATE_SHA}",
+                    {
+                        "commit": {"message": message},
+                        "parents": [{"sha": NEW_HEAD_SHA}],
+                    },
+                )
+                result = self.run_script(self.triage_script, self.triage_env())
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(outputs(self.output)["runnable"], "true")
 
     def test_default_filter_uses_instrumented_source_regex(self) -> None:
         self.set_compare(
@@ -485,6 +506,22 @@ class PublishScriptTests(CoverageWorkflowTestBase):
         env.update(overrides)
         return env
 
+    def test_publish_step_receives_restart_filter_inputs(self) -> None:
+        self.assertEqual(
+            yq(
+                '.jobs.publish.steps[] | select(.id == "publish") '
+                "| .env.AGENT_RESTART_PATHS"
+            ),
+            "${{ inputs.agent_restart_paths }}",
+        )
+        self.assertEqual(
+            yq(
+                '.jobs.publish.steps[] | select(.id == "publish") '
+                "| .env.INSTRUMENTED_SOURCE_REGEX"
+            ),
+            "${{ inputs.instrumented_source_regex }}",
+        )
+
     def test_retargets_candidate_onto_non_restart_head_move(self) -> None:
         result = self.run_script(
             self.publish_script, self.publish_env(), cwd=self.workspace
@@ -506,6 +543,7 @@ class PublishScriptTests(CoverageWorkflowTestBase):
             self.remote, "log", "-1", "--pretty=%B", f"refs/heads/{expected_branch}"
         )
         self.assertIn("Agent: test-coverage-agent", remote_message)
+        self.assertIn(f"Coverage-Base: {self.base_sha}", remote_message)
 
         pr_body = (
             self.runner / "test-coverage-agent-pr-body.md"
@@ -551,6 +589,78 @@ class PublishScriptTests(CoverageWorkflowTestBase):
             text=True,
         )
         self.assertNotEqual(check.returncode, 0)
+
+    def test_does_not_close_maintainer_edited_stale_pr(self) -> None:
+        maintainer_sha = "e" * 40
+        self.set_fixture(
+            "repos/owner/repo/pulls",
+            [
+                {
+                    "number": 12,
+                    "head": {"sha": maintainer_sha},
+                }
+            ],
+        )
+        self.set_fixture(
+            f"repos/owner/repo/commits/{maintainer_sha}",
+            {
+                "commit": {"message": "maintainer: adjust tests"},
+                "parents": [{"sha": self.head_before}],
+            },
+        )
+        self.set_fixture(
+            "repos/owner/repo/compare/"
+            f"{self.head_before}...{self.new_head}",
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "files": [{"filename": "src/App/Foo.cs", "status": "modified"}],
+            },
+        )
+        result = self.run_script(
+            self.publish_script, self.publish_env(), cwd=self.workspace
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs(self.output)["skipped"], "true")
+        self.assertIn("maintainer changes are preserved", result.stdout)
+        self.assertNotIn("pr close 12", self.stub_log())
+
+    def test_closes_agent_owned_stale_pr(self) -> None:
+        stale_sha = "e" * 40
+        self.set_fixture(
+            "repos/owner/repo/pulls",
+            [
+                {
+                    "number": 12,
+                    "head": {"sha": stale_sha},
+                }
+            ],
+        )
+        self.set_fixture(
+            f"repos/owner/repo/commits/{stale_sha}",
+            {
+                "commit": {
+                    "message": "test: old candidate\n\nAgent: test-coverage-agent\n"
+                    f"Coverage-Base: {self.base_sha}"
+                },
+                "parents": [{"sha": self.head_before}],
+            },
+        )
+        self.set_fixture(
+            "repos/owner/repo/compare/"
+            f"{self.head_before}...{self.new_head}",
+            {
+                "status": "ahead",
+                "behind_by": 0,
+                "files": [{"filename": "src/App/Foo.cs", "status": "modified"}],
+            },
+        )
+        result = self.run_script(
+            self.publish_script, self.publish_env(), cwd=self.workspace
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(outputs(self.output)["skipped"], "true")
+        self.assertIn("pr close 12", self.stub_log())
 
 
 if __name__ == "__main__":

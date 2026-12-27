@@ -154,8 +154,9 @@ Policy, job execution, and workflow logic live here.
   `report_artifact`, optional `agent_restart_paths` and
   `instrumented_source_regex`, and the same three secrets.
 - If a PR head moves while only paths outside `agent_restart_paths` change
-  (for example `Directory.Build.props`), an existing open stacked candidate is
-  reused and duplicate agent runs are skipped. If the head moves during
+  (for example `Directory.Build.props`) and the report base is unchanged, an
+  existing open stacked candidate for that base is reused and duplicate agent
+  runs are skipped. If the head moves during
   validation, the validated candidate is retargeted onto the new head instead
   of being discarded. A skipped publish due to a moved head/base emits a
   `::warning::` annotation, a step summary with both SHAs, and the preserved
