@@ -248,6 +248,15 @@ root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
 python3 "${root}/tests/workflows/test_opencode_publish.py"
 '''
 
+[tasks.test-coverage-agent]
+shell = "bash -c"
+description = "Runs the test coverage agent workflow regression suite"
+run = '''
+set -eu
+root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+python3 "${root}/tests/workflows/test_coverage_agent.py"
+'''
+
 [tasks.validate-workflows]
 shell = "bash -c"
 description = "Parses every workflow YAML file"
