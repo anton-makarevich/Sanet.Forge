@@ -143,12 +143,24 @@ Policy, job execution, and workflow logic live here.
 
 - Inputs: `module_workflow_regex` (regex alternation of module workflow file
   basenames without `.yml`), `instrumented_source_regex` (regex alternation of
-  `src/` directory names), and `cocodif_include` (comma-separated Cocodif
-  `--include` globs)
+  `src/` directory names), `cocodif_include` (comma-separated Cocodif
+  `--include` globs), and optional `agent_restart_paths` (newline- or
+  comma-separated repository-relative glob patterns whose changes restart the
+  coverage agent on a new PR head; when empty, defaults to `src/` directories
+  matched by `instrumented_source_regex`)
 - Secrets: `OPENCODE_API_KEY`, `OPENCODE_BOT_TOKEN`, `RELEASE_TOKEN` (forwarded
   to the coverage agent when a report is produced)
 - `test-coverage-agent.yml` accepts `pr_number`, `head_sha`, `base_sha`,
-  `report_artifact`, and the same three secrets.
+  `report_artifact`, optional `agent_restart_paths` and
+  `instrumented_source_regex`, and the same three secrets.
+- If a PR head moves while only paths outside `agent_restart_paths` change
+  (for example `Directory.Build.props`) and the report base is unchanged, an
+  existing open stacked candidate for that base is reused and duplicate agent
+  runs are skipped. If the head moves during
+  validation, the validated candidate is retargeted onto the new head instead
+  of being discarded. A skipped publish due to a moved head/base emits a
+  `::warning::` annotation, a step summary with both SHAs, and the preserved
+  `test-coverage-result` artifact name/id for recovery.
 
 ## Shared tooling (`mise.toml`)
 
@@ -158,7 +170,7 @@ Shared dependencies and commands live in this repository's `mise.toml`:
 - Tasks: `install-opencode`, `install-skills`, `install-serena`,
   `update-serena`, `install-cocodif`, `review-result-clip`,
   `review-result-validate`, `test-review-result`, `test-pr-review`,
-  `test-opencode-publish`, and `validate-workflows`.
+  `test-opencode-publish`, `test-coverage-agent`, and `validate-workflows`.
 
 Reusable workflows check out Sanet.Forge at the pinned workflow revision using
 `job.workflow_repository` / `job.workflow_sha` and invoke these tasks from that
@@ -233,11 +245,14 @@ their own regression checks:
 mise run test-review-result
 mise run test-pr-review
 mise run test-opencode-publish
+mise run test-coverage-agent
 ```
 
 The OpenCode publish regression test extracts the `publish` and
 `Report the result` shell blocks from `.github/workflows/opencode.yml` with
-`yq` and runs them against local `git`, `gh`, and `sleep` stubs.
+`yq` and runs them against local `git`, `gh`, and `sleep` stubs. The coverage
+agent regression test similarly runs the triage and publish scripts against a
+local git remote and `gh` stubs.
 
 ## License
 

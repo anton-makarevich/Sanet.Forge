@@ -18,6 +18,11 @@ on:
         description: Comma-separated Cocodif --include glob list for instrumented source directories
         required: true
         type: string
+      agent_restart_paths:
+        description: Newline- or comma-separated glob patterns for paths whose changes restart the coverage agent on a new PR head; when empty, defaults to src directories matched by instrumented_source_regex
+        required: false
+        type: string
+        default: ''
     secrets:
       OPENCODE_API_KEY:
         description: Provider key for the test coverage agent
@@ -511,3 +516,5 @@ jobs:
       head_sha: ${{ needs.post-coverage-comment.outputs.head_sha }}
       base_sha: ${{ needs.post-coverage-comment.outputs.base_sha }}
       report_artifact: cocodif-report
+      agent_restart_paths: ${{ inputs.agent_restart_paths }}
+      instrumented_source_regex: ${{ inputs.instrumented_source_regex }}

@@ -13,7 +13,10 @@ name: Test Coverage Agent
 #     PR head and base SHAs the report was generated for, accepts only an open,
 #     same-repository PR whose live head and base both match those SHAs, and
 #     skips when the latest head commit was produced by this agent (so a push
-#     that leaves gaps cannot loop). It also skips reports with no coverage gaps.
+#     that leaves gaps cannot loop). It also skips reports with no coverage
+#     gaps, and skips duplicate runs when an open stacked candidate already
+#     covers the head or the head moved only outside agent_restart_paths since
+#     that candidate's base.
 #   - write_tests checks out tooling from the default branch, installs the
 #     pinned OpenCode CLI, repository skills and Serena, builds a trusted
 #     OpenCode config/instruction directory from the default branch (including
@@ -32,7 +35,11 @@ name: Test Coverage Agent
 #     reported separately; it is not a publication gate.
 #   - publish holds the PAT and runs on a fresh runner. It re-reads the PR and
 #     skips publishing if it is no longer open or if its head or base moved
-#     relative to the report SHAs; a moved base requires a manual rerun.
+#     relative to the report SHAs; a moved base requires a manual rerun. When
+#     only the head moved and the diff from the report head touches only paths
+#     outside agent_restart_paths, the validated candidate is retargeted onto
+#     the new head. Skipped publications emit a visible warning annotation,
+#     a step summary, and the preserved artifact id/name for recovery.
 #     The patch is validated again (tests/**/*.cs only, no deletes/renames,
 #     regular files only) and applied as data with hooks disabled. The commit
 #     is pushed to a deterministic agent-owned branch and published as a
@@ -69,6 +76,16 @@ on:
       report_artifact:
         required: true
         type: string
+      agent_restart_paths:
+        description: Newline- or comma-separated glob patterns for paths whose changes restart the coverage agent on a new PR head; when empty, defaults to src directories matched by instrumented_source_regex
+        required: false
+        type: string
+        default: ''
+      instrumented_source_regex:
+        description: Regex alternation of src directory names used as the default restart path filter
+        required: false
+        type: string
+        default: ''
     secrets:
       OPENCODE_API_KEY:
         required: true
@@ -116,6 +133,8 @@ jobs:
           REPORT_SHA: ${{ inputs.head_sha }}
           REPORT_BASE_SHA: ${{ inputs.base_sha }}
           REPORT_FILE: ${{ runner.temp }}/coverage-report/cocodif-report.md
+          AGENT_RESTART_PATHS: ${{ inputs.agent_restart_paths }}
+          INSTRUMENTED_SOURCE_REGEX: ${{ inputs.instrumented_source_regex }}
         run: |
           set -euo pipefail
           runnable=false
@@ -139,9 +158,136 @@ jobs:
 
           skip() {
             echo "$1"
+            echo "::notice::$1"
             runnable=false
             write_outputs
             exit 0
+          }
+
+          # Decide whether commits from one PR head to another only touch paths
+          # outside the configured agent restart filter. Returns 0 for a safe
+          # non-restart delta and 1 when a fresh agent run is required or the
+          # comparison cannot be trusted (fail closed).
+          paths_only_outside_restart() {
+            local from_sha="$1" to_sha="$2"
+            local compare_file decision_file python_rc=0
+            if [ "${from_sha}" = "${to_sha}" ]; then
+              RESTART_CHECK_DETAIL="the head is unchanged"
+              return 0
+            fi
+            compare_file="$(mktemp)"
+            decision_file="$(mktemp)"
+            if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${from_sha}...${to_sha}" > "${compare_file}" 2>/dev/null; then
+              rm -f "${compare_file}" "${decision_file}"
+              RESTART_CHECK_DETAIL="commits ${from_sha} and ${to_sha} could not be compared"
+              return 1
+            fi
+            python3 - "${compare_file}" "${AGENT_RESTART_PATHS:-}" "${INSTRUMENTED_SOURCE_REGEX:-}" > "${decision_file}" 2>&1 <<'PY' || python_rc=$?
+          import fnmatch
+          import json
+          import re
+          import sys
+
+          compare_path, patterns_raw, source_regex = sys.argv[1:4]
+          try:
+              with open(compare_path, encoding="utf-8") as handle:
+                  data = json.load(handle)
+          except Exception as exc:
+              print(f"the commit comparison could not be read: {exc}")
+              sys.exit(1)
+
+          status = data.get("status")
+          if status == "identical":
+              print("the commits are identical")
+              sys.exit(0)
+          if status != "ahead" or int(data.get("behind_by") or 0) != 0:
+              print(f"the commit comparison is not a forward head move (status={status!r})")
+              sys.exit(1)
+          files = data.get("files") or []
+          if len(files) >= 300:
+              print("the commit comparison reports 300 or more changed files and may be truncated")
+              sys.exit(1)
+
+          patterns = [p.strip() for p in re.split(r"[\r\n,]+", patterns_raw) if p.strip()]
+          def is_restart_path(path):
+              if patterns:
+                  return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+              if not source_regex:
+                  return True
+              try:
+                  return re.search(r"^src/(?:" + source_regex + r")/", path) is not None
+              except re.error:
+                  return True
+
+          changed = []
+          for entry in files:
+              for key in ("filename", "previous_filename"):
+                  path = entry.get(key)
+                  if path and path not in changed:
+                      changed.append(path)
+          if not changed:
+              print("the commit comparison reported no changed files for different commits")
+              sys.exit(1)
+          matching = sorted(path for path in changed if is_restart_path(path))
+          if matching:
+              print("changed path(s) match agent_restart_paths: " + ", ".join(matching[:20]))
+              sys.exit(1)
+          print("all changed paths are outside agent_restart_paths: " + ", ".join(sorted(changed)[:20]))
+          sys.exit(0)
+          PY
+            RESTART_CHECK_DETAIL="$(tr '\n' ' ' < "${decision_file}" | sed 's/[[:space:]]*$//')"
+            rm -f "${compare_file}" "${decision_file}"
+            [ "${python_rc}" -eq 0 ]
+          }
+
+          # Reuse an open stacked coverage candidate instead of starting a
+          # duplicate agent run when the head moved only outside the configured
+          # restart paths since the candidate was produced.
+          REUSE_MESSAGE=""
+          find_reusable_candidate() {
+            local prs_json candidates candidate_sha candidate_ref candidate_number updated_at
+            local commit_json commit_message parent_sha coverage_base
+            if ! prs_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls" --method GET \
+                -f state=open -f "base=${head_ref}" -f per_page=100 2>/dev/null)"; then
+              echo "::warning::Could not inspect existing coverage agent candidates; continuing with a fresh agent run."
+              return 1
+            fi
+            if ! candidates="$(jq -r --arg prefix "agent/pr-${NUMBER}-coverage-" --arg owner "${GITHUB_REPOSITORY}" '
+              [.[] | select(.head.repo.full_name == $owner) | select(.head.ref | startswith($prefix))]
+              | sort_by(.updated_at // "") | reverse
+              | .[] | [.head.sha, .head.ref, (.number | tostring), (.updated_at // "")] | @tsv' <<<"${prs_json}" 2>/dev/null)"; then
+              echo "::warning::Could not parse existing coverage agent candidates; continuing with a fresh agent run."
+              return 1
+            fi
+            while IFS=$'\t' read -r candidate_sha candidate_ref candidate_number updated_at; do
+              [ -n "${candidate_sha}" ] || continue
+              [ -n "${candidate_number}" ] || continue
+              if ! commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${candidate_sha}" 2>/dev/null)"; then
+                echo "::warning::Could not inspect existing stacked PR #${candidate_number} (${candidate_ref}); ignoring it."
+                continue
+              fi
+              commit_message="$(jq -r '.commit.message // empty' <<<"${commit_json}")"
+              if ! grep -qxF 'Agent: test-coverage-agent' <<<"${commit_message}"; then
+                continue
+              fi
+              coverage_base="$(awk 'index($0, "Coverage-Base: ") == 1 { print substr($0, 16); exit }' <<<"${commit_message}")"
+              if ! [[ "${coverage_base}" =~ ^[0-9a-f]{40}$ ]] || [ "${coverage_base}" != "${base_sha}" ]; then
+                continue
+              fi
+              parent_sha="$(jq -r '.parents[0].sha // empty' <<<"${commit_json}")"
+              if ! [[ "${parent_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+                continue
+              fi
+              if [ "${parent_sha}" = "${head_sha}" ]; then
+                REUSE_MESSAGE="An existing coverage agent candidate for head ${head_sha} is already open as stacked PR #${candidate_number} (branch ${candidate_ref}); skipping the duplicate agent run."
+                return 0
+              fi
+              if paths_only_outside_restart "${parent_sha}" "${head_sha}"; then
+                REUSE_MESSAGE="PR head moved from ${parent_sha} to ${head_sha}, and ${RESTART_CHECK_DETAIL}; reusing the existing candidate from stacked PR #${candidate_number} (branch ${candidate_ref}) instead of starting a fresh agent run."
+                return 0
+              fi
+            done <<<"${candidates}"
+            return 1
           }
 
           if ! [[ "${NUMBER}" =~ ^[0-9]+$ ]] \
@@ -195,6 +341,10 @@ jobs:
           commit_message="$(jq -r '.commit.message // empty' <<<"${commit_json}")"
           if grep -qxF 'Agent: test-coverage-agent' <<<"${commit_message}"; then
             skip "The latest head commit was produced by the coverage agent; waiting for a new push before running again."
+          fi
+
+          if find_reusable_candidate; then
+            skip "${REUSE_MESSAGE}"
           fi
 
           # Carry the exact report base/head SHAs validated above through
@@ -844,6 +994,7 @@ jobs:
       skipped: ${{ steps.publish.outputs.skipped }}
       skip_reason: ${{ steps.publish.outputs.skip_reason }}
       publish_error: ${{ steps.publish.outputs.publish_error }}
+      artifact_id: ${{ steps.publish.outputs.artifact_id }}
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
@@ -871,6 +1022,9 @@ jobs:
           SOURCE_URL: ${{ needs.triage.outputs.source_url }}
           VALIDATE_RESULT: ${{ needs.validate.result }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          RUN_ID: ${{ github.run_id }}
+          AGENT_RESTART_PATHS: ${{ inputs.agent_restart_paths }}
+          INSTRUMENTED_SOURCE_REGEX: ${{ inputs.instrumented_source_regex }}
         run: |
           set -euo pipefail
           result="${RUNNER_TEMP}/test-coverage-result"
@@ -971,6 +1125,88 @@ jobs:
             exit 1
           }
 
+          LIVE_HEAD_SHA=""
+          LIVE_BASE_SHA=""
+          SOURCE_SKIP_REASON=""
+          TARGET_HEAD_SHA="${HEAD_BEFORE}"
+          RETARGETED=false
+          RESTART_CHECK_DETAIL=""
+
+          # Return 0 only when the diff between two commits is a forward head
+          # move touching paths outside agent_restart_paths. Any unverifiable
+          # comparison fails closed so a fresh agent run is kept.
+          paths_only_outside_restart() {
+            local from_sha="$1" to_sha="$2"
+            local compare_file decision_file python_rc=0
+            if [ "${from_sha}" = "${to_sha}" ]; then
+              RESTART_CHECK_DETAIL="the head is unchanged"
+              return 0
+            fi
+            compare_file="$(mktemp)"
+            decision_file="$(mktemp)"
+            if ! gh api "repos/${GITHUB_REPOSITORY}/compare/${from_sha}...${to_sha}" > "${compare_file}" 2>/dev/null; then
+              rm -f "${compare_file}" "${decision_file}"
+              RESTART_CHECK_DETAIL="commits ${from_sha} and ${to_sha} could not be compared"
+              return 1
+            fi
+            python3 - "${compare_file}" "${AGENT_RESTART_PATHS:-}" "${INSTRUMENTED_SOURCE_REGEX:-}" > "${decision_file}" 2>&1 <<'PY' || python_rc=$?
+          import fnmatch
+          import json
+          import re
+          import sys
+
+          compare_path, patterns_raw, source_regex = sys.argv[1:4]
+          try:
+              with open(compare_path, encoding="utf-8") as handle:
+                  data = json.load(handle)
+          except Exception as exc:
+              print(f"the commit comparison could not be read: {exc}")
+              sys.exit(1)
+
+          status = data.get("status")
+          if status == "identical":
+              print("the commits are identical")
+              sys.exit(0)
+          if status != "ahead" or int(data.get("behind_by") or 0) != 0:
+              print(f"the commit comparison is not a forward head move (status={status!r})")
+              sys.exit(1)
+          files = data.get("files") or []
+          if len(files) >= 300:
+              print("the commit comparison reports 300 or more changed files and may be truncated")
+              sys.exit(1)
+
+          patterns = [p.strip() for p in re.split(r"[\r\n,]+", patterns_raw) if p.strip()]
+          def is_restart_path(path):
+              if patterns:
+                  return any(fnmatch.fnmatchcase(path, pattern) for pattern in patterns)
+              if not source_regex:
+                  return True
+              try:
+                  return re.search(r"^src/(?:" + source_regex + r")/", path) is not None
+              except re.error:
+                  return True
+
+          changed = []
+          for entry in files:
+              for key in ("filename", "previous_filename"):
+                  path = entry.get(key)
+                  if path and path not in changed:
+                      changed.append(path)
+          if not changed:
+              print("the commit comparison reported no changed files for different commits")
+              sys.exit(1)
+          matching = sorted(path for path in changed if is_restart_path(path))
+          if matching:
+              print("changed path(s) match agent_restart_paths: " + ", ".join(matching[:20]))
+              sys.exit(1)
+          print("all changed paths are outside agent_restart_paths: " + ", ".join(sorted(changed)[:20]))
+          sys.exit(0)
+          PY
+            RESTART_CHECK_DETAIL="$(tr '\n' ' ' < "${decision_file}" | sed 's/[[:space:]]*$//')"
+            rm -f "${compare_file}" "${decision_file}"
+            [ "${python_rc}" -eq 0 ]
+          }
+
           check_source_pr() {
             local pr_json=""
             if ! pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")"; then
@@ -981,29 +1217,100 @@ jobs:
             pr_state="$(jq -r '.state // empty' <<<"${pr_json}")"
             live_head_sha="$(jq -r '.head.sha // empty' <<<"${pr_json}")"
             live_base_sha="$(jq -r '.base.sha // empty' <<<"${pr_json}")"
+            LIVE_HEAD_SHA="${live_head_sha}"
+            LIVE_BASE_SHA="${live_base_sha}"
             SOURCE_SKIP_REASON=""
             if [ "${pr_state}" != "open" ]; then
               SOURCE_SKIP_REASON="Publishing was skipped because pull request #${PR_NUMBER} is not open (${pr_state:-unknown})."
               return 0
             fi
-            if [ "${live_head_sha}" != "${HEAD_BEFORE}" ] && [ "${live_base_sha}" != "${BASE_SHA}" ]; then
-              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request head and base moved during validation; a fresh coverage run is needed for the new head and current base."
+            if [ "${live_head_sha}" != "${TARGET_HEAD_SHA}" ] && [ "${live_base_sha}" != "${BASE_SHA}" ]; then
+              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request head and base moved during validation (head ${TARGET_HEAD_SHA} -> ${live_head_sha:-unknown}, base ${BASE_SHA} -> ${live_base_sha:-unknown}); a fresh coverage run is needed for the new head and current base."
               return 0
             fi
-            if [ "${live_head_sha}" != "${HEAD_BEFORE}" ]; then
-              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request head moved during validation; a fresh run will handle the new head."
+            if [ "${live_head_sha}" != "${TARGET_HEAD_SHA}" ]; then
+              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request head moved during validation (from ${TARGET_HEAD_SHA} to ${live_head_sha:-unknown}); a fresh run will handle the new head."
               return 0
             fi
             if [ "${live_base_sha}" != "${BASE_SHA}" ]; then
-              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request base moved during validation; a base-only change does not start a fresh run automatically, so re-run coverage for the current base before publishing."
+              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request base moved during validation (from ${BASE_SHA} to ${live_base_sha:-unknown}); a base-only change does not start a fresh run automatically, so re-run coverage for the current base before publishing."
               return 0
             fi
             return 1
           }
 
+          resolve_publish_target() {
+            local pr_json=""
+            if ! pr_json="$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" 2>/dev/null)"; then
+              echo "::error::Could not read pull request #${PR_NUMBER} before publishing."
+              exit 1
+            fi
+            local pr_state live_head_sha live_base_sha
+            pr_state="$(jq -r '.state // empty' <<<"${pr_json}")"
+            live_head_sha="$(jq -r '.head.sha // empty' <<<"${pr_json}")"
+            live_base_sha="$(jq -r '.base.sha // empty' <<<"${pr_json}")"
+            LIVE_HEAD_SHA="${live_head_sha}"
+            LIVE_BASE_SHA="${live_base_sha}"
+            SOURCE_SKIP_REASON=""
+            if [ "${pr_state}" != "open" ]; then
+              SOURCE_SKIP_REASON="Publishing was skipped because pull request #${PR_NUMBER} is not open (${pr_state:-unknown})."
+              return 1
+            fi
+            if [ "${live_head_sha}" = "${HEAD_BEFORE}" ] && [ "${live_base_sha}" = "${BASE_SHA}" ]; then
+              TARGET_HEAD_SHA="${HEAD_BEFORE}"
+              return 0
+            fi
+            if [ "${live_head_sha}" != "${HEAD_BEFORE}" ] && [ "${live_base_sha}" != "${BASE_SHA}" ]; then
+              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request head and base moved during validation (head ${HEAD_BEFORE} -> ${live_head_sha:-unknown}, base ${BASE_SHA} -> ${live_base_sha:-unknown}); a fresh coverage run is needed for the new head and current base."
+              return 1
+            fi
+            if [ "${live_base_sha}" != "${BASE_SHA}" ]; then
+              SOURCE_SKIP_REASON="Publishing was skipped because the source pull request base moved during validation (from ${BASE_SHA} to ${live_base_sha:-unknown}); a base-only change does not start a fresh run automatically, so re-run coverage for the current base before publishing."
+              return 1
+            fi
+            if paths_only_outside_restart "${HEAD_BEFORE}" "${live_head_sha}"; then
+              TARGET_HEAD_SHA="${live_head_sha}"
+              RETARGETED=true
+              echo "::notice::PR head moved from ${HEAD_BEFORE} to ${TARGET_HEAD_SHA}, but ${RESTART_CHECK_DETAIL}; retargeting the validated candidate onto the new head."
+              return 0
+            fi
+            SOURCE_SKIP_REASON="Publishing was skipped because the source pull request head moved during validation (from ${HEAD_BEFORE} to ${live_head_sha:-unknown}) and ${RESTART_CHECK_DETAIL}; a fresh coverage run is needed for the new head."
+            return 1
+          }
+
+          ARTIFACT_ID=""
+          resolve_artifact_id() {
+            if [ -z "${RUN_ID:-}" ]; then
+              return 0
+            fi
+            ARTIFACT_ID="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${RUN_ID}/artifacts?name=test-coverage-result" \
+              --jq '.artifacts[0].id // empty' 2>/dev/null || true)"
+          }
+
           skip_publish() {
             local reason="$1"
+            local artifact_detail="\`test-coverage-result\`"
+            if [ -n "${ARTIFACT_ID}" ]; then
+              artifact_detail="${artifact_detail} (id ${ARTIFACT_ID})"
+            fi
+            local recovery="Download it with \`gh run download ${RUN_ID:-<run-id>} -n test-coverage-result\`"
+            local warning="${reason} Validated head: ${HEAD_BEFORE}; live head: ${LIVE_HEAD_SHA:-unknown}; validated base: ${BASE_SHA}; live base: ${LIVE_BASE_SHA:-unknown}. Preserved candidate artifact: ${artifact_detail}; ${recovery} or from ${RUN_URL}."
             echo "${reason}"
+            echo "::warning title=Coverage candidate was not published::${warning}"
+            if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+              {
+                echo "### ⚠️ Coverage candidate was not published"
+                echo
+                echo "${reason}"
+                echo
+                echo "- Validated head: \`${HEAD_BEFORE}\`"
+                echo "- Live head: \`${LIVE_HEAD_SHA:-unknown}\`"
+                echo "- Validated base: \`${BASE_SHA}\`"
+                echo "- Live base: \`${LIVE_BASE_SHA:-unknown}\`"
+                echo "- Candidate artifact: ${artifact_detail}"
+                echo "- Recovery: ${recovery} from [the workflow run](${RUN_URL})"
+              } >> "${GITHUB_STEP_SUMMARY}"
+            fi
             {
               echo "skipped=true"
               echo "skip_reason=${reason}"
@@ -1013,7 +1320,30 @@ jobs:
 
           close_stale_pr() {
             local number="$1"
+            local tip_sha="${2:-}"
             if [ -z "${number}" ]; then
+              return 0
+            fi
+            if [ -z "${tip_sha}" ]; then
+              local pr_json
+              if ! pr_json="$(GH_TOKEN="${PUSH_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/pulls/${number}" 2>/dev/null)"; then
+                echo "::warning::Could not inspect stacked PR #${number} before closing it; leaving it open."
+                return 0
+              fi
+              tip_sha="$(jq -r '.head.sha // empty' <<<"${pr_json}")"
+            fi
+            if [ -z "${tip_sha}" ] || ! [[ "${tip_sha}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::warning::Could not determine the branch tip of stacked PR #${number}; leaving it open."
+              return 0
+            fi
+            local commit_json commit_message
+            if ! commit_json="$(GH_TOKEN="${PUSH_TOKEN}" gh api "repos/${GITHUB_REPOSITORY}/commits/${tip_sha}" 2>/dev/null)"; then
+              echo "::warning::Could not inspect the branch tip ${tip_sha} of stacked PR #${number}; leaving it open."
+              return 0
+            fi
+            commit_message="$(jq -r '.commit.message // empty' <<<"${commit_json}")"
+            if ! grep -qxF 'Agent: test-coverage-agent' <<<"${commit_message}"; then
+              echo "::warning::Not closing stacked PR #${number}: branch tip ${tip_sha} is not a test-coverage-agent commit; maintainer changes are preserved."
               return 0
             fi
             if GH_TOKEN="${PUSH_TOKEN}" gh pr close "${number}" \
@@ -1025,12 +1355,35 @@ jobs:
           }
 
           find_stacked_pr_json() {
+            local branch="$1"
             gh api "repos/${GITHUB_REPOSITORY}/pulls" --method GET \
-              -f state=open -f "head=${GITHUB_REPOSITORY%%/*}:${agent_branch}" \
+              -f state=open -f "head=${GITHUB_REPOSITORY%%/*}:${branch}" \
               -f "base=${HEAD_REF}" --jq '.[0] // {}'
           }
 
+          close_stale_published_prs() {
+            local current_branch="$1"
+            local stale_json
+            stale_json="$(find_stacked_pr_json "${current_branch}")"
+            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_json}")"
+            if [ "${RETARGETED}" = "true" ] \
+                && [ "${current_branch}" != "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}" ]; then
+              stale_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
+              close_stale_pr "$(jq -r '.number // empty' <<<"${stale_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_json}")"
+            fi
+          }
+
           SOURCE_SKIP_REASON=""
+
+          resolve_artifact_id
+          echo "artifact_id=${ARTIFACT_ID}" >> "$GITHUB_OUTPUT"
+
+          if ! resolve_publish_target; then
+            stale_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
+            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_pr_json}")"
+            skip_publish "${SOURCE_SKIP_REASON}"
+            exit 0
+          fi
 
           # Author the push as the token owner, not the bot, so the published
           # history names the person whose PAT published it.
@@ -1062,8 +1415,8 @@ jobs:
           # The exact 'Agent: test-coverage-agent' trailer is used by triage for
           # loop prevention and by publication to recognize a previous
           # agent-published branch tip before replacing it.
-          body="$(printf 'Triggered by the Cocodif coverage report on the pull request: %s\nRun: %s\n\nAgent: test-coverage-agent' \
-            "${SOURCE_URL}" "${RUN_URL}")"
+          body="$(printf 'Triggered by the Cocodif coverage report on the pull request: %s\nRun: %s\n\nAgent: test-coverage-agent\nCoverage-Base: %s' \
+            "${SOURCE_URL}" "${RUN_URL}" "${BASE_SHA}")"
           coauthor="Co-authored-by: opencode-agent[bot] <219766164+opencode-agent[bot]@users.noreply.github.com>"
 
           # Build the commit without checking out the PR head working tree. The
@@ -1071,19 +1424,33 @@ jobs:
           # unnecessary because we only need to apply a validated tests-only
           # patch as data. Use a temporary index to create a tree on top of the
           # immutable head SHA, then push the resulting commit object.
-          git fetch --no-tags --depth=1 origin "${HEAD_BEFORE}"
+          git fetch --no-tags --depth=1 origin "${TARGET_HEAD_SHA}"
           tmp_index="$(mktemp)"
           trap 'rm -f "${tmp_index}"' EXIT
           export GIT_INDEX_FILE="${tmp_index}"
           export GIT_AUTHOR_NAME="${owner_name}" GIT_AUTHOR_EMAIL="${owner_email}"
           export GIT_COMMITTER_NAME="${owner_name}" GIT_COMMITTER_EMAIL="${owner_email}"
-          git read-tree "${HEAD_BEFORE}"
-          git apply --cached --binary --whitespace=nowarn "${patch}"
+          git read-tree "${TARGET_HEAD_SHA}"
+          apply_err="$(mktemp)"
+          if ! git apply --cached --binary --whitespace=nowarn "${patch}" 2>"${apply_err}"; then
+            cat "${apply_err}" >&2
+            rm -f "${apply_err}"
+            if [ "${RETARGETED}" = "true" ]; then
+              stale_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
+              close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${stale_pr_json}")"
+              SOURCE_SKIP_REASON="Publishing was skipped because the preserved candidate patch does not apply cleanly to the new head ${TARGET_HEAD_SHA} after retargeting; a fresh coverage run is needed for the new head."
+              skip_publish "${SOURCE_SKIP_REASON}"
+              exit 0
+            fi
+            echo "::error::The candidate patch did not apply cleanly to ${TARGET_HEAD_SHA}."
+            exit 1
+          fi
+          rm -f "${apply_err}"
 
           # Validate the resulting index: only added or modified regular C#
           # test files are permitted. Reject symlinks, gitlinks, deletes and
           # renames even when the path matches tests/**/*.cs.
-          changed_entries="$(git diff-index --cached --no-renames --name-status "${HEAD_BEFORE}")"
+          changed_entries="$(git diff-index --cached --no-renames --name-status "${TARGET_HEAD_SHA}")"
           if [ -z "${changed_entries}" ]; then
             echo "::error::The patch did not change any files."
             exit 1
@@ -1106,10 +1473,10 @@ jobs:
           done <<<"${changed_entries}"
 
           tree="$(git write-tree)"
-          commit="$(git commit-tree "${tree}" -p "${HEAD_BEFORE}" -m "${subject}" -m "${body}" -m "${coauthor}")"
+          commit="$(git commit-tree "${tree}" -p "${TARGET_HEAD_SHA}" -m "${subject}" -m "${body}" -m "${coauthor}")"
           unset GIT_INDEX_FILE GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL
 
-          agent_branch="agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}"
+          agent_branch="agent/pr-${PR_NUMBER}-coverage-${TARGET_HEAD_SHA:0:7}"
           pr_body_file="${RUNNER_TEMP}/test-coverage-agent-pr-body.md"
           pr_body_raw="${pr_body_file}.raw"
           pr_title_file="${RUNNER_TEMP}/test-coverage-agent-pr-title.txt"
@@ -1124,12 +1491,21 @@ jobs:
               echo "> - Workflow run: ${RUN_URL}"
               echo
             fi
+            if [ "${RETARGETED}" = "true" ]; then
+              echo "> **Candidate retargeted.** The source pull request head moved from \`${HEAD_BEFORE}\` to \`${TARGET_HEAD_SHA}\` after validation started, but the intervening changes only touch paths outside \`agent_restart_paths\`, so the validated candidate was reapplied onto the new head instead of rerunning the agent."
+              echo
+            fi
             echo "Stacked PR for the Cocodif coverage report on #${PR_NUMBER}: ${SOURCE_URL}"
             echo
             echo "- Source pull request: #${PR_NUMBER}"
             echo "- Target branch: \`${HEAD_REF}\`"
             echo "- Agent: \`test-coverage-agent\`"
             echo "- Validation: \`validate\` ${VALIDATE_RESULT}"
+            if [ "${TARGET_HEAD_SHA}" != "${HEAD_BEFORE}" ]; then
+              echo "- Candidate head: \`${TARGET_HEAD_SHA}\` (retargeted from \`${HEAD_BEFORE}\`; intervening changes only touch paths outside \`agent_restart_paths\`)"
+            else
+              echo "- Source head: \`${TARGET_HEAD_SHA}\`"
+            fi
             echo "- Workflow run: ${RUN_URL}"
             echo
             echo "---"
@@ -1166,8 +1542,7 @@ jobs:
           pr_title="$(cat "${pr_title_file}")"
 
           if check_source_pr; then
-            stale_pr_json="$(find_stacked_pr_json)"
-            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")"
+            close_stale_published_prs "${agent_branch}"
             skip_publish "${SOURCE_SKIP_REASON}"
             exit 0
           fi
@@ -1199,7 +1574,7 @@ jobs:
             )
           fi
 
-          existing_pr_json="$(find_stacked_pr_json)"
+          existing_pr_json="$(find_stacked_pr_json "${agent_branch}")"
           existing_pr_number="$(jq -r '.number // empty' <<<"${existing_pr_json}")"
           existing_pr_draft="$(jq -r '.draft // false' <<<"${existing_pr_json}")"
 
@@ -1232,14 +1607,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           if check_source_pr; then
-            stale_pr_json="$(find_stacked_pr_json)"
-            close_stale_pr "$(jq -r '.number // empty' <<<"${stale_pr_json}")"
+            close_stale_published_prs "${agent_branch}"
             skip_publish "${SOURCE_SKIP_REASON} The candidate commit was already pushed to ${agent_branch} (${commit})."
             exit 0
           fi
 
           # Re-read PR state after push; it may have changed while we were pushing.
-          existing_pr_json="$(find_stacked_pr_json)"
+          existing_pr_json="$(find_stacked_pr_json "${agent_branch}")"
           existing_pr_number="$(jq -r '.number // empty' <<<"${existing_pr_json}")"
           existing_pr_draft="$(jq -r '.draft // false' <<<"${existing_pr_json}")"
 
@@ -1279,9 +1653,20 @@ jobs:
           fi
 
           if check_source_pr; then
-            close_stale_pr "${pr_number}"
+            close_stale_pr "${pr_number}" "${commit}"
+            if [ "${RETARGETED}" = "true" ] \
+                && [ "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}" != "${agent_branch}" ]; then
+              old_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
+              close_stale_pr "$(jq -r '.number // empty' <<<"${old_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${old_pr_json}")"
+            fi
             skip_publish "${SOURCE_SKIP_REASON} The candidate commit was already pushed to ${agent_branch} (${commit})."
             exit 0
+          fi
+
+          if [ "${RETARGETED}" = "true" ] \
+              && [ "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}" != "${agent_branch}" ]; then
+            old_pr_json="$(find_stacked_pr_json "agent/pr-${PR_NUMBER}-coverage-${HEAD_BEFORE:0:7}")"
+            close_stale_pr "$(jq -r '.number // empty' <<<"${old_pr_json}")" "$(jq -r '.head.sha // empty' <<<"${old_pr_json}")"
           fi
 
           {
@@ -1328,6 +1713,7 @@ jobs:
           PUBLISH_SKIPPED: ${{ needs.publish.outputs.skipped }}
           PUBLISH_SKIP_REASON: ${{ needs.publish.outputs.skip_reason }}
           PUBLISH_ERROR: ${{ needs.publish.outputs.publish_error }}
+          CANDIDATE_ARTIFACT_ID: ${{ needs.publish.outputs.artifact_id }}
           SOURCE_HEAD_REF: ${{ needs.triage.outputs.head_ref }}
           AGENT_MODEL: ${{ needs.write_tests.outputs.agent_model }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
@@ -1347,6 +1733,10 @@ jobs:
               *) echo "${VALIDATE_RESULT:-unknown}" ;;
             esac
           }
+          artifact_label="\`test-coverage-result\`"
+          if [ -n "${CANDIDATE_ARTIFACT_ID:-}" ]; then
+            artifact_label="${artifact_label} (id ${CANDIDATE_ARTIFACT_ID})"
+          fi
           commit_link() {
             if [ -n "${PUBLISH_SHA:-}" ]; then
               echo "[\`${PUBLISH_SHA:0:12}\`](https://github.com/${REPO}/commit/${PUBLISH_SHA}) on branch \`${AGENT_BRANCH}\`"
@@ -1403,7 +1793,7 @@ jobs:
               echo
               echo "**Publishing skipped:** ${PUBLISH_SKIP_REASON:-Publishing was skipped because the source branch moved; re-run coverage for the current base before publishing.}"
               echo
-              echo "The candidate patch artifact \`test-coverage-result\` is attached to the [workflow run](${RUN_URL}) as a short-lived fallback."
+              echo "The candidate patch artifact ${artifact_label} is attached to the [workflow run](${RUN_URL}) as a short-lived fallback."
             elif [ "${PUBLISH_RESULT}" != "success" ]; then
               include_summary=true
               vlabel="$(validation_label)"
@@ -1424,13 +1814,13 @@ jobs:
                   ;;
               esac
               echo
-              echo "The candidate patch artifact \`test-coverage-result\` is attached to the [workflow run](${RUN_URL}) as a short-lived fallback."
+              echo "The candidate patch artifact ${artifact_label} is attached to the [workflow run](${RUN_URL}) as a short-lived fallback."
             else
               include_summary=true
               vlabel="$(validation_label)"
               echo "**Validation:** ${vlabel}. See the [workflow run](${RUN_URL}) for details."
               echo
-              echo "The generated candidate was not published. The candidate patch artifact \`test-coverage-result\` is attached to the [workflow run](${RUN_URL}) as a short-lived fallback."
+              echo "The generated candidate was not published. The candidate patch artifact ${artifact_label} is attached to the [workflow run](${RUN_URL}) as a short-lived fallback."
             fi
           } > "${prefix}"
           {
