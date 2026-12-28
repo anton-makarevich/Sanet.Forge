@@ -503,10 +503,13 @@ jobs:
     needs: post-coverage-comment
     if: needs.post-coverage-comment.outputs.has_report == 'true'
     uses: $/.github/workflows/test-coverage-agent.yml
+    # statuses: write keeps the advisory coverage/test-coverage-agent commit
+    # status on the PR head; callers must grant it to this reusable workflow.
     permissions:
       actions: read
       contents: write
       pull-requests: write
+      statuses: write
     secrets:
       OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
       OPENCODE_BOT_TOKEN: ${{ secrets.OPENCODE_BOT_TOKEN }}
