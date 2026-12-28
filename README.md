@@ -162,11 +162,14 @@ Policy, job execution, and workflow logic live here.
   `coverage/test-coverage-agent` commit status and creates the
   `test-coverage-agent` sticky comment with a workflow run link, then updates
   that same comment through generation, validation, publishing, and the final
-  report. Expected skips (for example no coverage gaps, a stale report, a fork,
-  or a previous agent commit) finish with a `success` status described as
+  report. Expected no-op skips (for example no coverage gaps, a fork, or a
+  previous agent commit) finish with a `success` status described as
   `Skipped: ...` because commit statuses have no neutral state. Failures and
   draft stacked PRs created after failed validation finish as `failure`.
-  Stale head/base runs do not write a status or comment.
+  Stale report runs do not publish a status or replace the comment. If a
+  runnable run already posted `pending`, a superseded head retires that pending
+  status without replacing the comment, and a base-only move finalizes the
+  unchanged head as a skipped run without publishing stale coverage results.
 - If a PR head moves while only paths outside `agent_restart_paths` change
   (for example `Directory.Build.props`) and the report base is unchanged, an
   existing open stacked candidate for that base is reused and duplicate agent

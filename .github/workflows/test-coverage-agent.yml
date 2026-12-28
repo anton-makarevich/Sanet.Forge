@@ -62,9 +62,12 @@ name: Test Coverage Agent
 #     test-coverage-agent sticky comment. Every write re-checks that the pull
 #     request is still open with the head and base SHAs of this run, and the
 #     per-PR workflow concurrency group serializes writers.
-#   - Commit statuses have no neutral state, so expected skips (no gaps, stale
-#     report, fork, previous agent commit, reused candidate) are reported as
-#     success with a "Skipped: ..." description instead of failure.
+#   - Commit statuses have no neutral state, so expected no-op skips (no gaps,
+#     fork, previous agent commit, reused candidate) are reported as success
+#     with a "Skipped: ..." description instead of failure. Stale report runs do
+#     not write a status or comment; if a pending status was already posted, a
+#     superseded head retires it and a base-only move finalizes the run as
+#     skipped without publishing stale coverage results.
 #   - report runs without checkout, consumes the summary artifact and updates the
 #     single sticky comment so repeated runs do not stack comments. It also
 #     posts the terminal commit status for runnable runs and expected skips.
@@ -132,6 +135,7 @@ jobs:
       source_url: ${{ steps.ctx.outputs.source_url }}
       skip_reason: ${{ steps.ctx.outputs.skip_reason }}
       skip_summary: ${{ steps.ctx.outputs.skip_summary }}
+      pending: ${{ steps.start.outputs.pending }}
     steps:
       - name: Download coverage report
         uses: actions/download-artifact@v8
@@ -349,18 +353,26 @@ jobs:
           if [ "${state}" != "open" ]; then
             skip "Pull request #${NUMBER} is not open; nothing to do." "Skipped: pull request not open"
           fi
-          if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ]; then
-            skip "Pull request #${NUMBER} comes from a fork; the coverage agent only pushes to branches in ${GITHUB_REPOSITORY}." "Skipped: fork pull request"
-          fi
           if [ -z "${head_ref}" ] || [ -z "${base_ref}" ] || ! [[ "${head_sha}" =~ ^[0-9a-f]{40}$ ]] || ! [[ "${base_sha}" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::Could not resolve the head and base of pull request #${NUMBER}."
             exit 1
           fi
           if [ "${REPORT_SHA}" != "${head_sha}" ]; then
-            skip "Coverage report was generated for ${REPORT_SHA}, but pull request #${NUMBER} head is ${head_sha}; skipping the stale report." "Skipped: stale coverage report"
+            # Keep the report revisions so the finalizer's freshness check
+            # rejects this stale report instead of attaching it to the live head.
+            live_head_sha="${head_sha}"
+            head_sha="${REPORT_SHA}"
+            base_sha="${REPORT_BASE_SHA}"
+            skip "Coverage report was generated for ${REPORT_SHA}, but pull request #${NUMBER} head is ${live_head_sha}; skipping the stale report." "Skipped: stale coverage report"
           fi
           if [ "${REPORT_BASE_SHA}" != "${base_sha}" ]; then
-            skip "Coverage report was generated against base ${REPORT_BASE_SHA}, but pull request #${NUMBER} base is ${base_sha}; skipping the stale report." "Skipped: stale coverage report"
+            live_base_sha="${base_sha}"
+            head_sha="${REPORT_SHA}"
+            base_sha="${REPORT_BASE_SHA}"
+            skip "Coverage report was generated against base ${REPORT_BASE_SHA}, but pull request #${NUMBER} base is ${live_base_sha}; skipping the stale report." "Skipped: stale coverage report"
+          fi
+          if [ "${head_repo}" != "${GITHUB_REPOSITORY}" ]; then
+            skip "Pull request #${NUMBER} comes from a fork; the coverage agent only pushes to branches in ${GITHUB_REPOSITORY}." "Skipped: fork pull request"
           fi
 
           commit_json="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${head_sha}")"
@@ -395,6 +407,7 @@ jobs:
         run: |
           set -euo pipefail
           echo "publish=false" >> "$GITHUB_OUTPUT"
+          echo "pending=false" >> "$GITHUB_OUTPUT"
           PR_DETAILS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
             --jq '[.state, .head.sha, .base.sha] | @tsv')
           PR_STATE=$(printf '%s' "$PR_DETAILS" | cut -f1)
@@ -410,6 +423,7 @@ jobs:
             -f context=coverage/test-coverage-agent \
             -f "description=Generating tests" \
             -f "target_url=$RUN_URL" >/dev/null
+          echo "pending=true" >> "$GITHUB_OUTPUT"
           comment="$RUNNER_TEMP/test-coverage-agent-comment.md"
           {
             echo "### 🧪 Test Coverage Agent"
@@ -423,7 +437,9 @@ jobs:
           echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - name: Create in-progress sticky comment
+        id: start_comment
         if: steps.start.outputs.publish == 'true'
+        continue-on-error: true
         uses: marocchino/sticky-pull-request-comment@v4
         with:
           number: ${{ steps.ctx.outputs.number }}
@@ -431,6 +447,11 @@ jobs:
           path: ${{ steps.start.outputs.comment }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Warn when in-progress sticky comment failed
+        if: steps.start_comment.outcome == 'failure'
+        shell: bash
+        run: 'echo "::warning::Could not create the in-progress test-coverage-agent sticky comment; continuing with the coverage agent."'
 
   write_tests:
     needs: triage
@@ -954,7 +975,9 @@ jobs:
           echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - name: Update sticky comment for validation
+        id: progress_comment
         if: steps.progress.outputs.publish == 'true'
+        continue-on-error: true
         uses: marocchino/sticky-pull-request-comment@v4
         with:
           number: ${{ needs.triage.outputs.number }}
@@ -962,6 +985,11 @@ jobs:
           path: ${{ steps.progress.outputs.comment }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Warn when validation progress comment failed
+        if: steps.progress_comment.outcome == 'failure'
+        shell: bash
+        run: 'echo "::warning::Could not update the test-coverage-agent sticky comment for validation."'
 
   # Applies the exact candidate patch to the captured PR head and runs the
   # affected test projects without any provider or push credentials.
@@ -1179,7 +1207,9 @@ jobs:
           echo "publish=true" >> "$GITHUB_OUTPUT"
 
       - name: Update sticky comment for publishing
+        id: progress_comment
         if: steps.progress.outputs.publish == 'true'
+        continue-on-error: true
         uses: marocchino/sticky-pull-request-comment@v4
         with:
           number: ${{ needs.triage.outputs.number }}
@@ -1187,6 +1217,11 @@ jobs:
           path: ${{ steps.progress.outputs.comment }}
         env:
           GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Warn when publishing progress comment failed
+        if: steps.progress_comment.outcome == 'failure'
+        shell: bash
+        run: 'echo "::warning::Could not update the test-coverage-agent sticky comment for publishing; continuing with publication."'
 
       - name: Publish
         id: publish
@@ -1561,6 +1596,9 @@ jobs:
             skip_publish "${SOURCE_SKIP_REASON}"
             exit 0
           fi
+          # Export the verified target before later publication failures can
+          # exit, so the finalizer can report against the live resolved head.
+          echo "target_head_sha=${TARGET_HEAD_SHA}" >> "$GITHUB_OUTPUT"
 
           # Author the push as the token owner, not the bot, so the published
           # history names the person whose PAT published it.
@@ -1853,14 +1891,14 @@ jobs:
             echo "skipped=false"
             echo "skip_reason="
             echo "publish_error="
-            echo "target_head_sha=${TARGET_HEAD_SHA}"
           } >> "$GITHUB_OUTPUT"
 
   report:
     needs: [triage, write_tests, validate, publish]
     if: >-
       always() &&
-      needs.triage.result == 'success'
+      (needs.triage.result == 'success' ||
+       (needs.triage.result == 'failure' && needs.triage.outputs.runnable == 'true'))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -1875,9 +1913,69 @@ jobs:
           path: ./artifact
         continue-on-error: true
 
+      - name: Verify PR head and base before finalizing
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ needs.triage.outputs.number }}
+          ORIGINAL_HEAD_SHA: ${{ needs.triage.outputs.head_sha }}
+          EXPECTED_HEAD_SHA: ${{ needs.publish.outputs.target_head_sha || needs.triage.outputs.head_sha }}
+          EXPECTED_BASE_SHA: ${{ needs.triage.outputs.base_sha }}
+          PENDING_STATUS: ${{ needs.triage.outputs.pending }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "publish=false" >> "$GITHUB_OUTPUT"
+          echo "base_moved=false" >> "$GITHUB_OUTPUT"
+          echo "retire_head_sha=" >> "$GITHUB_OUTPUT"
+          if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || ! [[ "${EXPECTED_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || ! [[ "${EXPECTED_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Missing pull request number or head/base SHAs before finalizing the coverage agent report."
+            exit 1
+          fi
+          PR_DETAILS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
+            --jq '[.state, .head.sha, .base.sha] | @tsv')
+          PR_STATE=$(printf '%s' "$PR_DETAILS" | cut -f1)
+          LIVE_HEAD_SHA=$(printf '%s' "$PR_DETAILS" | cut -f2)
+          LIVE_BASE_SHA=$(printf '%s' "$PR_DETAILS" | cut -f3)
+          echo "observed_head_sha=${LIVE_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          if [ "$PR_STATE" != "open" ]; then
+            echo "::notice::PR #$PR_NUMBER is no longer open; skipping terminal coverage agent status and comment."
+            exit 0
+          fi
+          if [ "$LIVE_HEAD_SHA" = "$EXPECTED_HEAD_SHA" ]; then
+            if [ "$LIVE_BASE_SHA" = "$EXPECTED_BASE_SHA" ]; then
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+              echo "head_sha=${EXPECTED_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            elif [ "${PENDING_STATUS:-}" = "true" ]; then
+              echo "::notice::PR #$PR_NUMBER base moved during the run on the same head; finalizing the started run as skipped."
+              echo "publish=true" >> "$GITHUB_OUTPUT"
+              echo "head_sha=${EXPECTED_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+              echo "base_moved=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "::notice::PR #$PR_NUMBER base moved before finalizing a run that never started; skipping terminal status and comment."
+              exit 0
+            fi
+            if [ "${PENDING_STATUS:-}" = "true" ] \
+                && [[ "${ORIGINAL_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
+                && [ "${ORIGINAL_HEAD_SHA}" != "${EXPECTED_HEAD_SHA}" ]; then
+              echo "retire_head_sha=${ORIGINAL_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+            fi
+            exit 0
+          fi
+          if [ "${PENDING_STATUS:-}" = "true" ] \
+              && [[ "${ORIGINAL_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] \
+              && [ "${ORIGINAL_HEAD_SHA}" != "${LIVE_HEAD_SHA}" ]; then
+            echo "::notice::PR #$PR_NUMBER head moved to ${LIVE_HEAD_SHA}; retiring the pending status on ${ORIGINAL_HEAD_SHA} without replacing the sticky comment."
+            echo "retire_head_sha=${ORIGINAL_HEAD_SHA}" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::PR #$PR_NUMBER head moved to ${LIVE_HEAD_SHA} or is no longer current; skipping terminal coverage agent status and comment."
+          fi
+
       - name: Build the report
         id: build
         env:
+          TRIAGE_RESULT: ${{ needs.triage.result }}
+          BASE_MOVED: ${{ steps.verify.outputs.base_moved }}
           RUNNABLE: ${{ needs.triage.outputs.runnable }}
           SKIP_REASON: ${{ needs.triage.outputs.skip_reason }}
           SKIP_SUMMARY: ${{ needs.triage.outputs.skip_summary }}
@@ -1927,13 +2025,39 @@ jobs:
               echo ""
             fi
           }
-          if [ "${RUNNABLE:-}" != "true" ]; then
+          if [ "${BASE_MOVED:-}" = "true" ]; then
+            status_state="success"
+            status_description="Skipped: base changed during run"
+            {
+              echo "### 🧪 Test Coverage Agent"
+              echo
+              echo "**Skipped:** The pull request base changed during the run, so no coverage results were published. Re-run coverage for the current base."
+            } > "${prefix}"
+            {
+              echo
+              echo "**Reviewed head:** \`${HEAD_SHA}\`"
+              echo "**Run:** [workflow run](${RUN_URL})"
+            } > "${suffix}"
+          elif [ "${RUNNABLE:-}" != "true" ]; then
             status_state="success"
             status_description="${SKIP_SUMMARY:-Skipped}"
             {
               echo "### 🧪 Test Coverage Agent"
               echo
               echo "**Skipped:** ${SKIP_REASON:-The coverage agent did not run.}"
+            } > "${prefix}"
+            {
+              echo
+              echo "**Reviewed head:** \`${HEAD_SHA}\`"
+              echo "**Run:** [workflow run](${RUN_URL})"
+            } > "${suffix}"
+          elif [ "${TRIAGE_RESULT:-success}" != "success" ]; then
+            status_state="failure"
+            status_description="Coverage agent setup failed"
+            {
+              echo "### 🧪 Test Coverage Agent"
+              echo
+              echo "**Run failed:** the coverage setup job failed (${TRIAGE_RESULT}). See the [workflow run](${RUN_URL}) for details."
             } > "${prefix}"
             {
               echo
@@ -2108,35 +2232,10 @@ jobs:
           pathlib.Path(output_path).write_text(body, encoding="utf-8")
           PY
 
-      - name: Verify PR head and base before finalizing
-        id: verify
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ needs.triage.outputs.number }}
-          EXPECTED_HEAD_SHA: ${{ needs.publish.outputs.target_head_sha || needs.triage.outputs.head_sha }}
-          EXPECTED_BASE_SHA: ${{ needs.triage.outputs.base_sha }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "publish=false" >> "$GITHUB_OUTPUT"
-          if ! [[ "${PR_NUMBER:-}" =~ ^[0-9]+$ ]] || ! [[ "${EXPECTED_HEAD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || ! [[ "${EXPECTED_BASE_SHA:-}" =~ ^[0-9a-f]{40}$ ]]; then
-            echo "::error::Missing pull request number or head/base SHAs before finalizing the coverage agent report."
-            exit 1
-          fi
-          PR_DETAILS=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" \
-            --jq '[.state, .head.sha, .base.sha] | @tsv')
-          PR_STATE=$(printf '%s' "$PR_DETAILS" | cut -f1)
-          LIVE_HEAD_SHA=$(printf '%s' "$PR_DETAILS" | cut -f2)
-          LIVE_BASE_SHA=$(printf '%s' "$PR_DETAILS" | cut -f3)
-          if [ "$PR_STATE" != "open" ] || [ "$LIVE_HEAD_SHA" != "$EXPECTED_HEAD_SHA" ] || [ "$LIVE_BASE_SHA" != "$EXPECTED_BASE_SHA" ]; then
-            echo "::notice::PR #$PR_NUMBER head/base moved or is no longer open (head ${LIVE_HEAD_SHA:-unknown}, base ${LIVE_BASE_SHA:-unknown}); skipping terminal coverage agent status and comment."
-            exit 0
-          fi
-          echo "head_sha=${EXPECTED_HEAD_SHA}" >> "$GITHUB_OUTPUT"
-          echo "publish=true" >> "$GITHUB_OUTPUT"
-
       - name: Post sticky comment
+        id: final_comment
         if: steps.verify.outputs.publish == 'true'
+        continue-on-error: true
         uses: marocchino/sticky-pull-request-comment@v4
         with:
           number: ${{ needs.triage.outputs.number }}
@@ -2145,21 +2244,46 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ github.token }}
 
+      - name: Warn when final sticky comment failed
+        if: steps.final_comment.outcome == 'failure'
+        shell: bash
+        run: 'echo "::warning::Could not post the terminal test-coverage-agent sticky comment; commit status will still be published."'
+
       - name: Post terminal commit status
-        if: steps.verify.outputs.publish == 'true'
+        if: >-
+          always() &&
+          (steps.verify.outputs.publish == 'true' || steps.verify.outputs.retire_head_sha != '')
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ steps.verify.outputs.head_sha }}
+          OBSERVED_HEAD_SHA: ${{ steps.verify.outputs.observed_head_sha }}
+          RETIRE_HEAD_SHA: ${{ steps.verify.outputs.retire_head_sha }}
+          PUBLISH_TERMINAL: ${{ steps.verify.outputs.publish }}
           STATUS_STATE: ${{ steps.build.outputs.status_state }}
           STATUS_DESCRIPTION: ${{ steps.build.outputs.status_description }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
-          description="$(printf '%s' "${STATUS_DESCRIPTION:-}" | cut -c1-140)"
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
-            --method POST \
-            -f "state=${STATUS_STATE}" \
-            -f context=coverage/test-coverage-agent \
-            -f "description=${description}" \
-            -f "target_url=${RUN_URL}" >/dev/null
+          post_status() {
+            local sha="$1" state="$2" description="$3"
+            description="$(printf '%s' "${description}" | cut -c1-140)"
+            gh api "repos/$GITHUB_REPOSITORY/statuses/${sha}" \
+              --method POST \
+              -f "state=${state}" \
+              -f context=coverage/test-coverage-agent \
+              -f "description=${description}" \
+              -f "target_url=${RUN_URL}" >/dev/null
+          }
+          if [ "${PUBLISH_TERMINAL:-}" = "true" ] && [ -n "${HEAD_SHA:-}" ]; then
+            post_status "${HEAD_SHA}" "${STATUS_STATE}" "${STATUS_DESCRIPTION}"
+          fi
+          if [ -n "${RETIRE_HEAD_SHA:-}" ] && [ "${RETIRE_HEAD_SHA}" != "${HEAD_SHA:-}" ]; then
+            successor="${HEAD_SHA:-${OBSERVED_HEAD_SHA:-}}"
+            if [ -n "${successor}" ]; then
+              retire_description="Superseded by ${successor:0:12}"
+            else
+              retire_description="Superseded: PR head changed"
+            fi
+            post_status "${RETIRE_HEAD_SHA}" success "${retire_description}"
+          fi
