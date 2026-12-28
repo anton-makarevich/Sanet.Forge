@@ -122,6 +122,9 @@ class CoverageWorkflowTestBase(unittest.TestCase):
         cls.publish_script = yq(
             '.jobs.publish.steps[] | select(.id == "publish") | .run'
         )
+        cls.report_script = yq(
+            '.jobs.report.steps[] | select(.id == "build") | .run'
+        )
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory(prefix="coverage-agent-")
@@ -376,6 +379,139 @@ class TriageScriptTests(CoverageWorkflowTestBase):
         result = self.run_script(self.triage_script, env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(outputs(self.output)["runnable"], "false")
+
+    def test_no_coverage_gaps_skip_outputs_terminal_skip_summary(self) -> None:
+        self.report.write_text(
+            "# Diff Coverage\n\n- **Files with gaps**: 0\n", encoding="utf-8"
+        )
+        result = self.run_script(self.triage_script, self.triage_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = outputs(self.output)
+        self.assertEqual(data["runnable"], "false")
+        self.assertEqual(data["skip_summary"], "Skipped: no coverage gaps")
+        self.assertEqual(data["head_sha"], NEW_HEAD_SHA)
+        self.assertEqual(data["base_sha"], BASE_SHA)
+
+
+class ReportScriptTests(CoverageWorkflowTestBase):
+    def report_env(self, **overrides: str) -> dict[str, str]:
+        env = self.base_env()
+        env.update(
+            {
+                "RUNNABLE": "true",
+                "SKIP_REASON": "",
+                "SKIP_SUMMARY": "",
+                "HEAD_SHA": NEW_HEAD_SHA,
+                "WRITE_RESULT": "success",
+                "VALIDATE_RESULT": "success",
+                "PUBLISH_RESULT": "success",
+                "HAS_CHANGES": "true",
+                "PR_URL": "https://github.com/owner/repo/pull/123",
+                "STACKED_PR_NUMBER": "123",
+                "AGENT_BRANCH": "agent/pr-42-coverage-abcdef0",
+                "PR_IS_DRAFT": "false",
+                "PUBLISH_SHA": "",
+                "PUBLISH_SKIPPED": "false",
+                "PUBLISH_SKIP_REASON": "",
+                "PUBLISH_ERROR": "",
+                "CANDIDATE_ARTIFACT_ID": "",
+                "SOURCE_HEAD_REF": "feature",
+                "AGENT_MODEL": "opencode/big-pickle",
+                "RUN_URL": "https://github.com/owner/repo/actions/runs/555",
+                "REPO": "owner/repo",
+            }
+        )
+        env.update(overrides)
+        return env
+
+    def test_ready_stacked_pr_sets_success_status(self) -> None:
+        result = self.run_script(self.report_script, self.report_env())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = outputs(self.output)
+        self.assertEqual(data["status_state"], "success")
+        self.assertEqual(
+            data["status_description"],
+            "Stacked PR #123 created; validation passed",
+        )
+        comment = (self.root / "comment.trimmed.md").read_text(encoding="utf-8")
+        self.assertIn("**Stacked PR:**", comment)
+        self.assertIn("**Model:** `opencode/big-pickle`", comment)
+
+    def test_draft_stacked_pr_after_failed_validation_sets_failure_status(self) -> None:
+        result = self.run_script(
+            self.report_script,
+            self.report_env(VALIDATE_RESULT="failure", PR_IS_DRAFT="true"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = outputs(self.output)
+        self.assertEqual(data["status_state"], "failure")
+        self.assertEqual(
+            data["status_description"], "Draft PR #123; validation failed"
+        )
+
+    def test_no_test_changes_sets_success_status(self) -> None:
+        result = self.run_script(
+            self.report_script,
+            self.report_env(HAS_CHANGES="false", PUBLISH_RESULT="skipped"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = outputs(self.output)
+        self.assertEqual(data["status_state"], "success")
+        self.assertEqual(data["status_description"], "No test changes needed")
+
+    def test_expected_skip_sets_success_status_and_skip_comment(self) -> None:
+        result = self.run_script(
+            self.report_script,
+            self.report_env(
+                RUNNABLE="false",
+                SKIP_REASON="Cocodif report has no coverage gaps; nothing to do.",
+                SKIP_SUMMARY="Skipped: no coverage gaps",
+                WRITE_RESULT="skipped",
+                VALIDATE_RESULT="skipped",
+                PUBLISH_RESULT="skipped",
+                HAS_CHANGES="",
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        data = outputs(self.output)
+        self.assertEqual(data["status_state"], "success")
+        self.assertEqual(data["status_description"], "Skipped: no coverage gaps")
+        comment = (self.root / "comment.trimmed.md").read_text(encoding="utf-8")
+        self.assertIn("**Skipped:** Cocodif report has no coverage gaps", comment)
+
+
+class WorkflowVisibilityContractTests(unittest.TestCase):
+    def yq_json(self, expression: str, path: pathlib.Path = WORKFLOW) -> str:
+        result = subprocess.run(
+            ["yq", "-o=json", expression, str(path)],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+
+    def test_untrusted_jobs_do_not_gain_write_permissions(self) -> None:
+        self.assertEqual(
+            json.loads(self.yq_json(".jobs.write_tests.permissions")),
+            {"actions": "read", "contents": "read"},
+        )
+        self.assertEqual(
+            json.loads(self.yq_json(".jobs.validate.permissions")),
+            {"actions": "read", "contents": "read"},
+        )
+
+    def test_status_writers_have_statuses_write(self) -> None:
+        for job in ("triage", "report"):
+            with self.subTest(job=job):
+                permissions = json.loads(
+                    self.yq_json(f".jobs.{job}.permissions")
+                )
+                self.assertEqual(permissions.get("statuses"), "write")
+        coverage = REPO_ROOT / ".github" / "workflows" / "coverage-comment.yml"
+        permissions = json.loads(
+            self.yq_json(".jobs.trigger-coverage-agent.permissions", coverage)
+        )
+        self.assertEqual(permissions.get("statuses"), "write")
 
 
 class PublishScriptTests(CoverageWorkflowTestBase):

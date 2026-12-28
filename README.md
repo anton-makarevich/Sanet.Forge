@@ -141,6 +141,11 @@ Policy, job execution, and workflow logic live here.
 
 ### `coverage-comment.yml`
 
+- Permissions: callers must grant `actions: read`, `contents: write`,
+  `pull-requests: write`, and `statuses: write` to the shared coverage workflow
+  job. `statuses: write` is required for the advisory
+  `coverage/test-coverage-agent` commit status on the PR head; branch
+  protection does not need to require it.
 - Inputs: `module_workflow_regex` (regex alternation of module workflow file
   basenames without `.yml`), `instrumented_source_regex` (regex alternation of
   `src/` directory names), `cocodif_include` (comma-separated Cocodif
@@ -153,6 +158,15 @@ Policy, job execution, and workflow logic live here.
 - `test-coverage-agent.yml` accepts `pr_number`, `head_sha`, `base_sha`,
   `report_artifact`, optional `agent_restart_paths` and
   `instrumented_source_regex`, and the same three secrets.
+- When the agent is runnable it posts a `pending`
+  `coverage/test-coverage-agent` commit status and creates the
+  `test-coverage-agent` sticky comment with a workflow run link, then updates
+  that same comment through generation, validation, publishing, and the final
+  report. Expected skips (for example no coverage gaps, a stale report, a fork,
+  or a previous agent commit) finish with a `success` status described as
+  `Skipped: ...` because commit statuses have no neutral state. Failures and
+  draft stacked PRs created after failed validation finish as `failure`.
+  Stale head/base runs do not write a status or comment.
 - If a PR head moves while only paths outside `agent_restart_paths` change
   (for example `Directory.Build.props`) and the report base is unchanged, an
   existing open stacked candidate for that base is reused and duplicate agent
@@ -251,8 +265,8 @@ mise run test-coverage-agent
 The OpenCode publish regression test extracts the `publish` and
 `Report the result` shell blocks from `.github/workflows/opencode.yml` with
 `yq` and runs them against local `git`, `gh`, and `sleep` stubs. The coverage
-agent regression test similarly runs the triage and publish scripts against a
-local git remote and `gh` stubs.
+agent regression test similarly runs the triage, report, and publish scripts
+against a local git remote and `gh` stubs.
 
 ## License
 
