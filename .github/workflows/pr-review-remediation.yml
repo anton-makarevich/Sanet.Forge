@@ -883,6 +883,7 @@ jobs:
           SOLUTION_FILE: ${{ inputs.solution_file }}
           ANDROID_PROJECT: ${{ inputs.android_project }}
           BROWSER_PROJECT: ${{ inputs.browser_project }}
+          MISE_OVERRIDE_CONFIG_FILENAMES: mise.toml
         run: |
           set -euo pipefail
           result="${RUNNER_TEMP}/pr-review-remediation-result"
@@ -1091,6 +1092,11 @@ jobs:
               cp "${tooling}/.config/dotnet-tools.json" .config/dotnet-tools.json
             else
               rm -f .config/dotnet-tools.json
+            fi
+            find . -maxdepth 1 -iname 'nuget.config' -delete
+            base_nuget="$(find "${tooling}" -maxdepth 1 -type f -iname 'nuget.config' -print -quit)"
+            if [ -n "${base_nuget}" ]; then
+              cp "${base_nuget}" "$(basename "${base_nuget}")"
             fi
             if [ -d "${tooling}/tools/analyzer-gate" ]; then
               rm -rf tools/analyzer-gate
