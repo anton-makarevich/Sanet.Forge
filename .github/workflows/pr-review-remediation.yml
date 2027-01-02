@@ -883,6 +883,7 @@ jobs:
           SOLUTION_FILE: ${{ inputs.solution_file }}
           ANDROID_PROJECT: ${{ inputs.android_project }}
           BROWSER_PROJECT: ${{ inputs.browser_project }}
+          MISE_OVERRIDE_CONFIG_FILENAMES: mise.toml
         run: |
           set -euo pipefail
           result="${RUNNER_TEMP}/pr-review-remediation-result"
@@ -1073,8 +1074,8 @@ jobs:
           mapfile -t cs_files < <(printf '%s\n' "${paths[@]}" | grep -E '\.cs$' || true)
           if [ "${#cs_files[@]}" -gt 0 ]; then
             echo "::group::analyzer gate"
-            # Use the reviewed base's analyzer tooling and rule configuration so
-            # PR-head changes cannot weaken the gate.
+            # Use the reviewed base's analyzer tooling, pinned tool manifest and rule
+            # configuration so PR-head changes cannot weaken the gate.
             tooling="${RUNNER_TEMP}/pr-review-trusted-tooling"
             rm -rf "${tooling}"
             git worktree add --detach "${tooling}" "${BASE_SHA}"
@@ -1086,12 +1087,26 @@ jobs:
                 exit 1
               fi
             done
+            if [ -f "${tooling}/.config/dotnet-tools.json" ]; then
+              mkdir -p .config
+              cp "${tooling}/.config/dotnet-tools.json" .config/dotnet-tools.json
+            else
+              rm -f .config/dotnet-tools.json
+            fi
+            find . -maxdepth 1 -iname 'nuget.config' -delete
+            base_nuget="$(find "${tooling}" -maxdepth 1 -type f -iname 'nuget.config' -print -quit)"
+            if [ -n "${base_nuget}" ]; then
+              cp "${base_nuget}" "$(basename "${base_nuget}")"
+            fi
             if [ -d "${tooling}/tools/analyzer-gate" ]; then
               rm -rf tools/analyzer-gate
               cp -R "${tooling}/tools/analyzer-gate" tools/analyzer-gate
             else
               echo "::error::Trusted analyzer gate is missing from the reviewed base ${BASE_SHA}."
               exit 1
+            fi
+            if [ -f .config/dotnet-tools.json ]; then
+              dotnet tool restore
             fi
             ANALYZER_BASE="${BASE_SHA}" mise run analyzer-gate -- "${cs_files[@]}"
             echo "::endgroup::"
