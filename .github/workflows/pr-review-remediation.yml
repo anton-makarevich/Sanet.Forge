@@ -1073,8 +1073,8 @@ jobs:
           mapfile -t cs_files < <(printf '%s\n' "${paths[@]}" | grep -E '\.cs$' || true)
           if [ "${#cs_files[@]}" -gt 0 ]; then
             echo "::group::analyzer gate"
-            # Use the reviewed base's analyzer tooling and rule configuration so
-            # PR-head changes cannot weaken the gate.
+            # Use the reviewed base's analyzer tooling, pinned tool manifest and rule
+            # configuration so PR-head changes cannot weaken the gate.
             tooling="${RUNNER_TEMP}/pr-review-trusted-tooling"
             rm -rf "${tooling}"
             git worktree add --detach "${tooling}" "${BASE_SHA}"
@@ -1086,12 +1086,21 @@ jobs:
                 exit 1
               fi
             done
+            if [ -f "${tooling}/.config/dotnet-tools.json" ]; then
+              mkdir -p .config
+              cp "${tooling}/.config/dotnet-tools.json" .config/dotnet-tools.json
+            else
+              rm -f .config/dotnet-tools.json
+            fi
             if [ -d "${tooling}/tools/analyzer-gate" ]; then
               rm -rf tools/analyzer-gate
               cp -R "${tooling}/tools/analyzer-gate" tools/analyzer-gate
             else
               echo "::error::Trusted analyzer gate is missing from the reviewed base ${BASE_SHA}."
               exit 1
+            fi
+            if [ -f .config/dotnet-tools.json ]; then
+              dotnet tool restore
             fi
             ANALYZER_BASE="${BASE_SHA}" mise run analyzer-gate -- "${cs_files[@]}"
             echo "::endgroup::"
